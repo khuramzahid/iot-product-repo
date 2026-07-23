@@ -1,7 +1,7 @@
 /*
  * ============================================================
- *  ESP8266 LED Controller — Iteration 3
- *  WiFi Provisioning via Captive Portal + EEPROM Storage
+ *  ESP8266 LED Controller — Iteration 4
+ *  mDNS Device Discovery (Zero-Configuration Networking)
  * ============================================================
  *
  *  Board:     ESP-12E / NodeMCU ESP8266
@@ -25,29 +25,28 @@
  *
  *      HTML Client (browser on computer)
  *            │
- *            │ WebSocket (port 81)
+ *            │ WebSocket via mDNS hostname
+ *            │ ws://iot-led.local:81
  *            │
  *      Home Wi-Fi Router
  *            │
  *            │
- *      ESP8266 (Station Mode)
+ *      ESP8266 (Station Mode + mDNS)
  *
  *  What this sketch does:
  *    1. Reads Wi-Fi credentials from EEPROM on boot
  *    2. If credentials exist → connects to home Wi-Fi (Normal Mode)
  *    3. If no credentials  → starts Access Point + Captive Portal (Setup Mode)
  *    4. In Normal Mode: runs WebSocket server for real-time LED control
- *    5. Provides factory reset via HTTP endpoint, BOOT button, or RESET button
+ *    5. Advertises hostname via mDNS so clients use "iot-led.local"
+ *    6. Provides factory reset via HTTP endpoint, BOOT button, or RESET button
  *
- *  What changed from Iteration 2:
- *    • Removed hardcoded WIFI_SSID / WIFI_PASSWORD constants
- *    • Added EEPROM storage for persistent Wi-Fi credentials
- *    • Added SoftAP + Captive Portal for first-boot provisioning
- *    • Added Wi-Fi network scanning (dropdown in portal)
- *    • Added DNSServer for automatic captive portal detection
- *    • Added HTTP server on port 80 (factory reset endpoint)
- *    • Added factory reset: HTTP POST, BOOT button hold, or RESET button
- *    • Added "Factory Reset" button to the external HTML client
+ *  What changed from Iteration 3:
+ *    • Added mDNS (Multicast DNS) for automatic device discovery
+ *    • HTML client now connects via hostname instead of hardcoded IP
+ *    • Captive portal success page now shows the mDNS hostname
+ *    • Added startMDNS() and printNetworkInfo() helper functions
+ *    • No fallback discovery — mDNS only (intentional simplicity)
  *
  *  How to test:
  *    1. Upload this sketch to your NodeMCU
@@ -57,11 +56,10 @@
  *    5. A captive portal page should appear automatically
  *       (if not, open http://192.168.4.1 in your browser)
  *    6. Select your home Wi-Fi from the dropdown and enter the password
- *    7. The ESP will connect, display the assigned IP, and restart
- *    8. Note the IP address shown on the success page
- *    9. Update the ESP_IP in client/index.html with that IP
- *   10. Open client/index.html in one or more browser windows
- *   11. Click ON/OFF and watch all windows update in real time
+ *    7. The ESP will connect, display the hostname, and restart
+ *    8. Open client/index.html — it connects via iot-led.local automatically
+ *    9. No need to edit any IP address!
+ *   10. Click ON/OFF and watch all windows update in real time
  *
  *  How to factory reset:
  *    • Method 1: Press the physical RESET button on the board
@@ -72,6 +70,7 @@
  *  Required Libraries:
  *    • ESP8266WiFi        (built-in with ESP8266 board package)
  *    • ESP8266WebServer   (built-in with ESP8266 board package)
+ *    • ESP8266mDNS        (built-in with ESP8266 board package)
  *    • EEPROM             (built-in with ESP8266 board package)
  *    • DNSServer          (built-in with ESP8266 board package)
  *    • WebSocketsServer   (install "WebSockets" by Markus Sattler
@@ -87,13 +86,15 @@
 // ── Includes ────────────────────────────────────────────────
 #include <ESP8266WiFi.h>
 #include <ESP8266WebServer.h>
+#include <ESP8266mDNS.h>        // mDNS for hostname advertisement
 #include <EEPROM.h>
 #include <DNSServer.h>
 #include <WebSocketsServer.h>
 
 // ── Constants & Configuration ───────────────────────────────
-const char* AP_SSID     = "ESP8266-Setup";
-const char* AP_PASSWORD = "12345678";
+const char* AP_SSID      = "ESP8266-Setup";
+const char* AP_PASSWORD  = "12345678";
+const char* MDNS_HOSTNAME = "iot-led";    // Advertised as iot-led.local
 
 #define LED_PIN          LED_BUILTIN  // GPIO 2 on NodeMCU
 #define RESET_BUTTON_PIN 0            // GPIO 0 on NodeMCU (FLASH/BOOT button)
@@ -311,15 +312,24 @@ void handleProvisionRequest() {
     
     saveCredentials(ssid, pass);
 
-    // Send success response with the assigned IP directly
+    // Build the mDNS hostname string for display
+    String hostnameStr = String(MDNS_HOSTNAME) + ".local";
+
+    // Send success response with hostname AND IP address
     String html = "<!DOCTYPE html><html><head><meta name=\"viewport\" content=\"width=device-width, initial-scale=1.0\">"
       "<style>body{background:linear-gradient(135deg,#0f0c29,#302b63,#24243e);color:#fff;font-family:'Segoe UI',system-ui,sans-serif;text-align:center;padding:50px;min-height:100vh;display:flex;align-items:center;justify-content:center;}"
-      ".card{background:rgba(255,255,255,0.06);backdrop-filter:blur(12px);border:1px solid rgba(255,255,255,0.1);border-radius:24px;padding:40px;max-width:380px;width:100%;}"
-      "h2{color:#00b894;margin-bottom:16px;}p{color:#ccc;margin-bottom:12px;}.ip{font-size:1.8rem;font-weight:700;color:#00d2ff;margin:20px 0;letter-spacing:1px;}</style></head>"
+      ".card{background:rgba(255,255,255,0.06);backdrop-filter:blur(12px);border:1px solid rgba(255,255,255,0.1);border-radius:24px;padding:40px;max-width:420px;width:100%;}"
+      "h2{color:#00b894;margin-bottom:16px;}p{color:#ccc;margin-bottom:12px;}"
+      ".hostname{font-size:1.8rem;font-weight:700;color:#00d2ff;margin:16px 0;letter-spacing:1px;}"
+      ".ip{font-size:1.1rem;font-weight:600;color:#aaa;margin:8px 0;}"
+      ".hint{font-size:0.78rem;color:#888;margin-top:20px;line-height:1.5;}</style></head>"
       "<body><div class=\"card\"><h2>Configuration Successful</h2>"
       "<p>Connected to:</p><p style=\"color:#fff;font-weight:600;\">" + ssid + "</p>"
-      "<p>Assigned IP Address:</p><p class=\"ip\">" + WiFi.localIP().toString() + "</p>"
-      "<p style=\"font-size:0.8rem;color:#888;\">Device will restart in a few seconds.<br>Use the IP above in your client app.</p>"
+      "<p style=\"margin-top:16px;\">Hostname:</p><p class=\"hostname\">" + hostnameStr + "</p>"
+      "<p>Assigned IP:</p><p class=\"ip\">" + WiFi.localIP().toString() + "</p>"
+      "<p class=\"hint\">Device will restart in a few seconds.<br>"
+      "Use the hostname <b>" + hostnameStr + "</b> in your browser.<br>"
+      "No need to remember the IP address!</p>"
       "</div></body></html>";
     httpServer.send(200, "text/html", html);
 
@@ -400,15 +410,56 @@ bool connectToStoredWiFi() {
 
   if (WiFi.status() == WL_CONNECTED) {
     Serial.println("\n\n  ✓ Connected to WiFi!");
-    Serial.print("  IP Address:  ");
-    Serial.println(WiFi.localIP());
-    Serial.println("========================================\n");
     return true;
   } else {
     Serial.println("\n\n  ✗ Failed to connect.");
     Serial.println("========================================\n");
     return false;
   }
+}
+
+
+// ── startMDNS() ─────────────────────────────────────────────
+// Initializes mDNS (Multicast DNS) so the device is reachable
+// at "iot-led.local" instead of requiring a numeric IP address.
+//
+// mDNS works by broadcasting the hostname on the local network.
+// Any device that supports mDNS (most modern OS's) can then
+// resolve "iot-led.local" to the ESP8266's IP automatically.
+//
+// If mDNS fails to start, we print an error but continue
+// running — the HTTP and WebSocket servers still work via IP.
+bool startMDNS() {
+  Serial.println("[mDNS] Starting mDNS...");
+
+  if (MDNS.begin(MDNS_HOSTNAME)) {
+    Serial.println("[mDNS] mDNS started successfully.");
+    Serial.print("[mDNS] Hostname: ");
+    Serial.print(MDNS_HOSTNAME);
+    Serial.println(".local");
+    return true;
+  } else {
+    Serial.println("[mDNS] ERROR: Failed to start mDNS.");
+    return false;
+  }
+}
+
+
+// ── printNetworkInfo() ──────────────────────────────────────
+// Prints a summary of all network information to Serial.
+// Called once after Wi-Fi connection and mDNS initialization.
+void printNetworkInfo() {
+  Serial.println("\n========================================");
+  Serial.println("  Network Information");
+  Serial.println("========================================");
+  Serial.print("  SSID:      ");
+  Serial.println(WiFi.SSID());
+  Serial.print("  IP Address: ");
+  Serial.println(WiFi.localIP());
+  Serial.print("  Hostname:   ");
+  Serial.print(MDNS_HOSTNAME);
+  Serial.println(".local");
+  Serial.println("========================================\n");
 }
 
 // ── WebSocket Functions (From Iteration 2) ──────────────────
@@ -538,8 +589,8 @@ void setup() {
 
   Serial.println("\n\n");
   Serial.println("╔══════════════════════════════════════╗");
-  Serial.println("║   ESP8266 LED Controller - v3.0      ║");
-  Serial.println("║   Provisioning + WebSocket           ║");
+  Serial.println("║   ESP8266 LED Controller - v4.0      ║");
+  Serial.println("║   mDNS Device Discovery              ║");
   Serial.println("╚══════════════════════════════════════╝");
 
   pinMode(LED_PIN, OUTPUT);
@@ -550,17 +601,26 @@ void setup() {
 
   // 2. Try to load credentials
   if (loadCredentials()) {
-    // 3. Attempt connection
+    // 3. Attempt Wi-Fi connection
     if (connectToStoredWiFi()) {
       currentMode = MODE_NORMAL;
+
+      // 4. Start mDNS so the device is discoverable by hostname
+      startMDNS();
+
+      // 5. Print all network info (IP, hostname, SSID)
+      printNetworkInfo();
+
+      // 6. Start servers
       startWebSocketServer();
       startHTTPServer();
+
       Serial.println("[READY] System in NORMAL MODE.\n");
       return; // Success!
     }
   }
 
-  // 4. Fallback to setup mode
+  // Fallback to setup mode
   startProvisioningMode();
 }
 
@@ -576,6 +636,9 @@ void loop() {
     dnsServer.processNextRequest();
     httpServer.handleClient();
   } else {
+    // mDNS requires periodic updates to respond to queries.
+    // MDNS.update() must be called in every loop iteration.
+    MDNS.update();
     webSocket.loop();
     httpServer.handleClient();
   }

@@ -2,29 +2,32 @@
 <html lang="en">
 <!--
   ============================================================
-   ESP8266 LED Controller — Iteration 3
-   External WebSocket Client
+   ESP8266 LED Controller — Iteration 4
+   External WebSocket Client with mDNS Discovery
   ============================================================
 
    This file runs in your browser (on your computer/phone).
-   It connects to the ESP8266 via WebSocket over your home Wi-Fi
-   and provides real-time LED control with a Factory Reset option.
+   It connects to the ESP8266 via WebSocket using the mDNS
+   hostname "iot-led.local" — no IP address needed!
 
    How to use:
      1. First, provision your ESP8266 using the captive portal
         (connect to "ESP8266-Setup" AP and follow the instructions)
-     2. Note the IP address shown on the success page
-     3. Update the ESP_IP variable below (in the <script> section)
-        with the IP address of your ESP8266
-     4. Open this file in one or more browser windows
-     5. Click ON/OFF to control the LED in real time
-     6. Click "Factory Reset" to erase Wi-Fi credentials
+     2. Open this file in one or more browser windows
+     3. The client auto-connects via iot-led.local (mDNS)
+     4. Click ON/OFF to control the LED in real time
+     5. Click "Factory Reset" to erase Wi-Fi credentials
         and return the ESP to provisioning mode
 
-   What changed from Iteration 2:
-     • Added "Factory Reset Device" button
-     • Added factoryReset() function (HTTP POST to /factory-reset)
-     • Updated footer to Iteration 3
+   What changed from Iteration 3:
+     • Replaced hardcoded IP address with mDNS hostname
+     • Added "Resolving Device..." and "Connection Failed" states
+     • No manual IP configuration required
+
+   Note on mDNS:
+     mDNS (.local hostnames) is supported on most modern
+     operating systems. If resolution fails, the client
+     will display an error and keep retrying automatically.
 
   ============================================================
 -->
@@ -319,7 +322,7 @@
       ⚠️ Factory Reset Device
     </button>
 
-    <p class="footer">WebSocket Client — Iteration 3</p>
+    <p class="footer">WebSocket Client — Iteration 4 · mDNS Discovery</p>
   </div>
 
   <script>
@@ -327,12 +330,14 @@
     // ║              CONFIGURATION                               ║
     // ╚══════════════════════════════════════════════════════════╝
 
-    // ⚠️  UPDATE THIS with the IP address shown in the
-    //     ESP8266 Serial Monitor after it connects to Wi-Fi.
-    const ESP_IP = "192.168.18.243";
+    // mDNS hostname of the ESP8266 device.
+    // The device advertises itself as "iot-led.local" on the
+    // local network using Multicast DNS (mDNS).
+    // No IP address configuration needed!
+    const ESP_HOST = "iot-led.local";
 
-    // WebSocket connection URL
-    const WS_URL = `ws://${ESP_IP}:81`;
+    // WebSocket connection URL using the mDNS hostname
+    const WS_URL = `ws://${ESP_HOST}:81`;
 
     // How often to retry the connection when disconnected (ms)
     const RECONNECT_INTERVAL = 3000;
@@ -367,13 +372,15 @@
         socket.close();
       }
 
-      console.log(`[WS] Connecting to ${WS_URL}...`);
-      updateConnectionStatus('reconnecting');
+      console.log(`[WS] Resolving ${ESP_HOST} and connecting to ${WS_URL}...`);
+      updateConnectionStatus('resolving');
 
       socket = new WebSocket(WS_URL);
 
       // ── Connection Opened ──
       // Fired when the WebSocket handshake succeeds.
+      // This means the mDNS hostname resolved AND the TCP
+      // connection to the WebSocket server was established.
       socket.onopen = function () {
         console.log('[WS] Connected!');
         updateConnectionStatus('connected');
@@ -417,8 +424,11 @@
 
       // ── Connection Error ──
       // Fired when a WebSocket error occurs.
+      // This could mean the mDNS hostname could not be resolved,
+      // or the device is unreachable on the network.
       socket.onerror = function (error) {
-        console.error('[WS] Error:', error);
+        console.error('[WS] Error — hostname resolution or connection failed:', error);
+        updateConnectionStatus('failed');
         // The onclose handler will fire after this,
         // so reconnection is handled there.
       };
@@ -480,9 +490,21 @@
     //   'disconnected' → red badge
     //   'reconnecting' → yellow pulsing badge
     function updateConnectionStatus(status) {
-      connectionStatusEl.className = 'connection-status ' + status;
+      // Map status to CSS class (resolving and failed reuse
+      // existing visual styles for consistency)
+      const classMap = {
+        'resolving':    'reconnecting',   // yellow pulsing
+        'connected':    'connected',      // green
+        'disconnected': 'disconnected',   // red
+        'reconnecting': 'reconnecting',   // yellow pulsing
+        'failed':       'disconnected'    // red
+      };
+      connectionStatusEl.className = 'connection-status ' + (classMap[status] || status);
 
       switch (status) {
+        case 'resolving':
+          connectionTextEl.textContent = 'Resolving Device...';
+          break;
         case 'connected':
           connectionTextEl.textContent = 'Connected';
           break;
@@ -491,6 +513,9 @@
           break;
         case 'reconnecting':
           connectionTextEl.textContent = 'Reconnecting...';
+          break;
+        case 'failed':
+          connectionTextEl.textContent = 'Connection Failed';
           break;
       }
     }
@@ -503,7 +528,7 @@
         return;
       }
       console.log('[HTTP] Requesting factory reset...');
-      fetch(`http://${ESP_IP}/factory-reset`, { method: 'POST' })
+      fetch(`http://${ESP_HOST}/factory-reset`, { method: 'POST' })
         .then(res => {
           if (res.ok) {
             alert("Device is restarting...\n\nReconnect to the 'ESP8266-Setup' AP, then open http://192.168.4.1 to configure WiFi again.");
@@ -514,7 +539,7 @@
         })
         .catch(err => {
           console.error('Error during reset:', err);
-          alert("Error: Could not reach the device.");
+          alert("Error: Could not reach the device.\nMake sure your computer supports mDNS (.local) hostname resolution.");
         });
     }
 

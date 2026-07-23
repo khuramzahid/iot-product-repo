@@ -1,450 +1,326 @@
 # Prompt for Antigravity IDE
 
-You are implementing **Iteration 3** of an ESP8266-based IoT project. **Do not rewrite the project from scratch.** Instead, build upon the existing Iteration 2 implementation, preserving all existing functionality unless explicitly stated otherwise.
+You are implementing **Iteration 4** of an ESP8266-based IoT project. **Do not rewrite the project from scratch.** Extend the existing implementation while preserving all current functionality.
 
-The existing project already includes:
+The current project already supports:
 
-* ESP8266 connected to a home Wi-Fi network
+* Wi-Fi provisioning using a captive portal
+* EEPROM storage of Wi-Fi credentials
+* Automatic reconnection to the configured Wi-Fi
+* HTTP server
+* WebSocket server
 * External HTML client
-* WebSocket-based real-time communication
-* LED control
-* Multiple client support
-* Automatic WebSocket reconnection
+* Real-time LED control
+* Factory reset
 
-This iteration focuses exclusively on improving the Wi-Fi provisioning and device management experience.
+This iteration focuses **only** on eliminating the need for the user to manually configure the ESP8266's IP address in the HTML client.
 
 ---
 
 # Objective
 
-The goal of this iteration is to eliminate hard-coded Wi-Fi credentials by introducing a **first-boot provisioning flow using a captive portal**, while storing Wi-Fi credentials persistently in EEPROM.
+The goal of this iteration is to implement **automatic device discovery using mDNS (Multicast DNS)**.
 
-The existing WebSocket-based LED control architecture must remain fully functional and unchanged.
+After provisioning, the HTML client should connect to the ESP8266 using a hostname instead of a hardcoded IP address.
 
----
-
-# Architecture
-
-The firmware should operate in two modes.
+For example:
 
 ```text
-Power On
-    │
-    ▼
-Read EEPROM
-    │
-    ├── Credentials exist
-    │       │
-    │       ▼
-    │  Connect to Home WiFi (20s timeout)
-    │       │
-    │       ├── Success → NORMAL MODE
-    │       │               • HTTP Server
-    │       │               • WebSocket Server
-    │       │               • LED Control
-    │       │
-    │       └── Failure → SETUP MODE
-    │
-    └── No credentials
-            │
-            ▼
-       SETUP MODE
-            │
-            • SoftAP
-            • Captive Portal
-            • Wi-Fi Scan
-            • Credential Form
+Current:
+ws://192.168.1.20:81
+
+Target:
+ws://iot-led.local:81
 ```
 
----
-
-# Objectives for this Iteration
-
-This iteration should:
-
-* Remove the hard-coded `WIFI_SSID` and `WIFI_PASSWORD` constants.
-* Store Wi-Fi credentials persistently in EEPROM.
-* Automatically connect using stored credentials on boot.
-* Enter provisioning mode when credentials are unavailable.
-* Enter provisioning mode if connection fails within a configurable timeout.
-* Implement a captive portal for first-time setup.
-* Scan nearby Wi-Fi networks and display them in a dropdown list.
-* Use `DNSServer` so phones and laptops automatically detect the captive portal.
-* Add factory reset functionality.
-* Update the desktop HTML client with a Factory Reset button.
-* Preserve all existing LED control and WebSocket functionality.
+No IP address should need to be edited in the HTML client after the initial provisioning.
 
 ---
 
-# EEPROM Storage
+# Scope
 
-Implement persistent storage for:
+Implement **mDNS only**.
 
-* Wi-Fi SSID
-* Wi-Fi Password
+Do **not** implement any fallback discovery mechanisms such as:
 
-Store these inside EEPROM using a dedicated data structure.
+* Subnet scanning
+* Ping sweep
+* UDP broadcast
+* SSDP
+* UPnP
+* DNS-SD service discovery beyond hostname advertisement
+* Cloud registration
+* MQTT discovery
 
-The structure should include:
-
-* Magic marker
-* SSID
-* Password
-
-The magic marker should distinguish valid credentials from uninitialized EEPROM.
-
-Encapsulate EEPROM operations into dedicated functions.
-
-Suggested functions:
-
-* loadCredentials()
-* saveCredentials()
-* clearCredentials()
-
-EEPROM logic should not be scattered throughout the project.
+If mDNS resolution fails, the client should simply report the connection failure to the user.
 
 ---
 
-# Boot Behaviour
+# Firmware Requirements
 
-When the ESP8266 powers on:
+## Add mDNS Support
 
-### Case 1
+Use the ESP8266 mDNS library.
 
-If valid credentials exist:
-
-* Read credentials from EEPROM.
-* Attempt connection to Wi-Fi.
-* Use a configurable timeout (approximately 20 seconds).
-* Display connection progress on the Serial Monitor.
-
-If successful:
-
-* Print SSID.
-* Print assigned IP address.
-* Start HTTP Server.
-* Start WebSocket Server.
-
-If connection fails:
-
-* Enter Setup Mode automatically.
-
----
-
-### Case 2
-
-If credentials do not exist:
-
-Skip station mode completely.
-
-Immediately enter Setup Mode.
-
----
-
-# Setup Mode
-
-The ESP8266 should create a Wi-Fi Access Point.
+Advertise the device using a configurable hostname.
 
 Example:
 
+```cpp
+const char* MDNS_HOSTNAME = "iot-led";
 ```
+
+After connecting to Wi-Fi:
+
+* Initialize mDNS.
+* Register the hostname.
+* Print the hostname to the Serial Monitor.
+
+Example output:
+
+```text
+Connected to WiFi
+
 SSID:
-ESP8266-Setup
+HomeWiFi
 
-Password:
-12345678
+IP Address:
+192.168.1.20
+
+mDNS Hostname:
+iot-led.local
 ```
 
-The AP should host a captive portal.
+---
 
-Print to Serial:
+## WebSocket Server
 
+Keep the existing WebSocket server unchanged.
+
+The WebSocket server should continue listening on the existing port.
+
+Example:
+
+```text
+ws://iot-led.local:81
 ```
-Provisioning Mode
 
-Connect to:
+No protocol changes are required.
 
-ESP8266-Setup
+---
 
-Portal:
+## HTTP Server
 
-http://192.168.4.1
+Keep the existing HTTP server unchanged.
+
+All existing endpoints should continue working.
+
+---
+
+# Hostname Configuration
+
+Define the hostname in a single location.
+
+Example:
+
+```cpp
+const char* MDNS_HOSTNAME = "iot-led";
 ```
+
+Avoid hardcoding `"iot-led"` throughout the project.
+
+Future iterations may allow this hostname to become user-configurable.
+
+---
+
+# HTML Client
+
+Update the desktop HTML client.
+
+Remove the hardcoded IP address.
+
+Replace:
+
+```javascript
+const ESP_IP = "192.168.1.20";
+```
+
+with:
+
+```javascript
+const ESP_HOST = "iot-led.local";
+```
+
+Use the hostname when creating the WebSocket connection.
+
+Example:
+
+```javascript
+const socket = new WebSocket(`ws://${ESP_HOST}:81`);
+```
+
+---
+
+# Connection Status
+
+Improve the connection status display.
+
+Possible states:
+
+```text
+Resolving Device...
+Connecting...
+Connected
+Disconnected
+Connection Failed
+```
+
+If the browser cannot resolve the hostname or establish the WebSocket connection:
+
+* Display an informative message.
+* Continue attempting automatic WebSocket reconnection using the existing reconnect logic.
+* Do not attempt any alternative discovery methods.
+
+---
+
+# Automatic Reconnection
+
+Preserve the existing reconnect logic.
+
+When reconnecting:
+
+* Continue using the mDNS hostname.
+* Never fall back to an IP address.
 
 ---
 
 # Captive Portal
 
-Create a clean provisioning page.
+The captive portal should continue to display:
 
-The page should contain:
+* Assigned IP address
+* Connected Wi-Fi network
 
-* Project title
-* Brief instructions
-* Dropdown containing nearby Wi-Fi networks
-* Refresh button
-* Password field
-* Save button
-
-The UI should be responsive and modern.
-
----
-
-# Wi-Fi Scan
-
-When the provisioning page loads:
-
-Scan nearby Wi-Fi networks.
-
-Populate the dropdown with:
-
-* SSID
-* Signal strength (RSSI)
-
-Expose a dedicated endpoint such as:
-
-```
-GET /scan
-```
-
-Return JSON.
-
-The provisioning page should populate the dropdown using JavaScript.
-
----
-
-# Saving Credentials
-
-When the user presses Save:
-
-The firmware should:
-
-* Receive credentials through HTTP POST.
-* Validate input.
-* Attempt Wi-Fi connection without immediately saving to EEPROM.
-
-If connection succeeds:
-
-* Save credentials.
-* Commit EEPROM.
-* Return a success page.
-
-The success page should display:
-
-```
-Configuration Successful
-
-Connected to:
-
-<Home WiFi>
-
-Assigned IP:
-
-192.168.x.x
-```
-
-The assigned IP must be clearly visible because it will later be entered into the desktop HTML client.
-
-Restart the ESP8266 after a short delay.
-
----
-
-If the connection fails:
-
-Display an error page explaining that the connection failed.
-
-Remain in Setup Mode.
-
-Do not erase EEPROM.
-
-Allow the user to retry.
-
----
-
-# DNS Captive Portal
-
-Implement DNS redirection using `DNSServer`.
-
-Unknown DNS requests should resolve to:
-
-```
-192.168.4.1
-```
-
-This should allow phones and laptops to automatically launch the captive portal.
-
----
-
-# External HTML Client
-
-Update the existing desktop HTML client.
-
-Preserve:
-
-* WebSocket communication
-* LED controls
-* Connection status
-* Auto reconnect
-
-Add:
-
-```
-Factory Reset
-```
-
-button.
-
-Use a visually distinct style to indicate a destructive action.
-
----
-
-# Factory Reset
-
-Implement a Factory Reset API.
+Additionally, display the device hostname.
 
 Example:
 
+```text
+Configuration Successful
+
+Connected to:
+HomeWiFi
+
+Hostname:
+iot-led.local
+
+Assigned IP:
+192.168.1.20
 ```
-POST /factory-reset
-```
 
-When called:
-
-* Close WebSocket connections gracefully.
-* Clear EEPROM credentials.
-* Commit EEPROM.
-* Return HTTP success.
-* Restart the ESP8266.
-
-After restart:
-
-The device should enter Setup Mode.
+Explain that future browser connections should use the hostname rather than the IP address.
 
 ---
 
-# Hardware Reset Behaviour
+# Serial Debugging
 
-Provide a practical mechanism for clearing stored credentials using the hardware.
+Add useful debugging output.
 
-Because the ESP8266 RESET button cannot reliably be distinguished from every other reset source, implement a robust solution.
+Example:
 
-Examples include:
-
-* Holding the BOOT/FLASH button during startup.
-* Using reset reason detection where appropriate.
-
-Document the chosen approach.
-
-Avoid assuming that the RESET button alone can always be uniquely detected.
-
----
-
-# Serial Output
-
-Provide detailed debugging output.
-
-Examples:
-
-```
-Loading credentials...
-
-Credentials found.
-
+```text
 Connecting to WiFi...
 
 Connected.
 
-SSID:
-HomeWiFi
+IP Address:
+192.168.1.20
 
-IP:
-192.168.1.55
+Starting mDNS...
+
+Hostname:
+iot-led.local
+
+mDNS started successfully.
+
+Starting HTTP Server...
+
+Starting WebSocket Server...
 ```
 
-Provisioning:
+If mDNS initialization fails:
 
-```
-No credentials found.
-
-Entering Setup Mode...
-
-Access Point:
-ESP8266-Setup
-
-Portal:
-http://192.168.4.1
+```text
+Failed to start mDNS.
 ```
 
-Saving:
+Continue starting the HTTP and WebSocket servers so the failure can be diagnosed.
 
-```
-Received credentials.
+---
 
-Connecting...
+# Error Handling
 
-Connection successful.
+If the hostname cannot be registered:
 
-Saving credentials.
+* Print an error message.
+* Continue running the firmware normally.
 
-Restarting...
-```
-
-Factory Reset:
-
-```
-Factory Reset Requested.
-
-Clearing EEPROM...
-
-Restarting...
-```
+The project should remain usable for debugging.
 
 ---
 
 # Code Organization
 
-Refactor the firmware into well-defined functions.
+Encapsulate the mDNS implementation.
 
 Suggested functions:
 
-* loadCredentials()
-* saveCredentials()
-* clearCredentials()
-* connectToStoredWiFi()
-* startProvisioningMode()
-* scanAvailableNetworks()
-* handleProvisioningPage()
-* handleProvisionRequest()
-* handleFactoryReset()
-* startHTTPServer()
-* startWebSocketServer()
+* startMDNS()
+* printNetworkInformation()
 
-Each function should have a single responsibility.
+Avoid scattering mDNS code throughout the project.
+
+---
+
+# Documentation
+
+Update the project documentation.
+
+Explain:
+
+* What mDNS is.
+* Why it removes the need to manually configure IP addresses.
+* Why `.local` hostnames only work on the local network.
+* That browser and operating system support for mDNS may vary.
+* That this iteration intentionally implements **only mDNS** to demonstrate zero-configuration networking, without introducing fallback discovery mechanisms.
 
 ---
 
 # Code Quality
 
-The project is intended for an educational IoT course.
+This project is part of an educational IoT development course.
 
-The implementation should prioritize:
+The implementation should emphasize:
 
 * readability
-* maintainability
 * modularity
-* beginner-friendly code
-* extensive comments
 * descriptive function names
+* extensive comments
+* beginner-friendly explanations
 
-Avoid unnecessary optimization or abstraction.
+Avoid unnecessary abstraction.
 
 ---
 
 # Required Libraries
 
-Prefer libraries included with the ESP8266 board package whenever possible.
+List any new Arduino libraries required.
 
-If additional libraries are required (for example, `WebSockets` by Markus Sattler), list them clearly and explain why they are needed.
+For example:
+
+* ESP8266mDNS (provided with the ESP8266 board package)
+
+If additional libraries are needed, explain why.
 
 ---
 
@@ -453,14 +329,12 @@ If additional libraries are required (for example, `WebSockets` by Markus Sattle
 Provide:
 
 1. Updated ESP8266 firmware.
-2. Updated external `client/index.html`.
-3. EEPROM credential storage implementation.
-4. Captive portal implementation.
-5. Wi-Fi scanning implementation.
-6. DNS captive portal implementation.
-7. Factory reset implementation.
-8. Explanation of the complete provisioning workflow.
-9. Updated testing instructions.
-10. List of all required Arduino libraries.
+2. Updated `client/index.html`.
+3. mDNS initialization implementation.
+4. Updated network information display.
+5. Updated captive portal success page.
+6. Updated documentation explaining mDNS.
+7. Testing instructions for verifying hostname resolution.
+8. List of required Arduino libraries.
 
-Do **not** remove or alter the existing WebSocket-based LED control functionality.
+**Important:** Preserve all existing functionality, including captive portal provisioning, EEPROM credential storage, WebSocket-based LED control, factory reset, and automatic WebSocket reconnection. The only architectural change in this iteration should be replacing the hardcoded IP address with an mDNS hostname for device discovery.
