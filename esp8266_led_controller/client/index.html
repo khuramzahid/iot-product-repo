@@ -1,0 +1,464 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>ESP8266 LED Controller</title>
+  <style>
+    /* ── Reset & Base ─────────────────────────────── */
+    *,
+    *::before,
+    *::after {
+      margin: 0;
+      padding: 0;
+      box-sizing: border-box;
+    }
+
+    body {
+      font-family: 'Segoe UI', system-ui, -apple-system, sans-serif;
+      min-height: 100vh;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      background: linear-gradient(135deg, #0f0c29, #302b63, #24243e);
+      color: #e0e0e0;
+      padding: 20px;
+    }
+
+    /* ── Card Container ───────────────────────────── */
+    .card {
+      background: rgba(255, 255, 255, 0.06);
+      backdrop-filter: blur(12px);
+      -webkit-backdrop-filter: blur(12px);
+      border: 1px solid rgba(255, 255, 255, 0.1);
+      border-radius: 24px;
+      padding: 40px 36px;
+      width: 100%;
+      max-width: 380px;
+      text-align: center;
+      box-shadow: 0 8px 32px rgba(0, 0, 0, 0.4);
+    }
+
+    /* ── Title ─────────────────────────────────────── */
+    h1 {
+      font-size: 1.6rem;
+      font-weight: 700;
+      margin-bottom: 8px;
+      background: linear-gradient(90deg, #00d2ff, #7b2ff7);
+      -webkit-background-clip: text;
+      -webkit-text-fill-color: transparent;
+      background-clip: text;
+    }
+
+    .subtitle {
+      font-size: 0.85rem;
+      color: #888;
+      margin-bottom: 32px;
+    }
+
+    /* ── Connection Status Badge ──────────────────── */
+    .connection-status {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 6px 16px;
+      border-radius: 20px;
+      font-size: 0.8rem;
+      font-weight: 600;
+      letter-spacing: 0.5px;
+      margin-bottom: 28px;
+      transition: all 0.3s ease;
+    }
+
+    .connection-status .dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      transition: background 0.3s ease;
+    }
+
+    .connection-status.connected {
+      background: rgba(0, 184, 148, 0.15);
+      color: #00b894;
+    }
+
+    .connection-status.connected .dot {
+      background: #00b894;
+      box-shadow: 0 0 8px rgba(0, 184, 148, 0.6);
+    }
+
+    .connection-status.disconnected {
+      background: rgba(214, 48, 49, 0.15);
+      color: #e17055;
+    }
+
+    .connection-status.disconnected .dot {
+      background: #e17055;
+      box-shadow: 0 0 8px rgba(214, 48, 49, 0.6);
+    }
+
+    .connection-status.reconnecting {
+      background: rgba(253, 203, 110, 0.15);
+      color: #fdcb6e;
+    }
+
+    .connection-status.reconnecting .dot {
+      background: #fdcb6e;
+      box-shadow: 0 0 8px rgba(253, 203, 110, 0.6);
+      animation: pulse 1s ease-in-out infinite;
+    }
+
+    @keyframes pulse {
+
+      0%,
+      100% {
+        opacity: 1;
+      }
+
+      50% {
+        opacity: 0.3;
+      }
+    }
+
+    /* ── LED Status Indicator ─────────────────────── */
+    .status-container {
+      margin-bottom: 36px;
+    }
+
+    .led-icon {
+      width: 80px;
+      height: 80px;
+      border-radius: 50%;
+      margin: 0 auto 16px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      font-size: 2rem;
+      transition: all 0.4s ease;
+    }
+
+    .led-icon.on {
+      background: radial-gradient(circle, #ffd700, #ff8c00);
+      box-shadow: 0 0 30px rgba(255, 215, 0, 0.6),
+        0 0 60px rgba(255, 140, 0, 0.3);
+    }
+
+    .led-icon.off {
+      background: rgba(255, 255, 255, 0.08);
+      box-shadow: 0 0 10px rgba(255, 255, 255, 0.05);
+    }
+
+    .status-label {
+      font-size: 0.8rem;
+      text-transform: uppercase;
+      letter-spacing: 3px;
+      color: #aaa;
+      margin-bottom: 6px;
+    }
+
+    .status-value {
+      font-size: 1.4rem;
+      font-weight: 700;
+      letter-spacing: 1px;
+      transition: color 0.3s ease;
+    }
+
+    .status-value.on {
+      color: #ffd700;
+    }
+
+    .status-value.off {
+      color: #666;
+    }
+
+    /* ── Buttons ───────────────────────────────────── */
+    .buttons {
+      display: flex;
+      gap: 16px;
+    }
+
+    .btn {
+      flex: 1;
+      padding: 16px 12px;
+      border: none;
+      border-radius: 16px;
+      font-size: 1rem;
+      font-weight: 600;
+      cursor: pointer;
+      color: #fff;
+      transition: transform 0.15s ease, box-shadow 0.25s ease, opacity 0.3s ease;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 8px;
+    }
+
+    .btn:active {
+      transform: scale(0.95);
+    }
+
+    .btn:disabled {
+      opacity: 0.4;
+      cursor: not-allowed;
+      transform: none;
+    }
+
+    .btn-on {
+      background: linear-gradient(135deg, #00b894, #00cec9);
+      box-shadow: 0 4px 15px rgba(0, 184, 148, 0.4);
+    }
+
+    .btn-on:hover:not(:disabled) {
+      box-shadow: 0 6px 25px rgba(0, 184, 148, 0.6);
+    }
+
+    .btn-off {
+      background: linear-gradient(135deg, #e17055, #d63031);
+      box-shadow: 0 4px 15px rgba(214, 48, 49, 0.4);
+    }
+
+    .btn-off:hover:not(:disabled) {
+      box-shadow: 0 6px 25px rgba(214, 48, 49, 0.6);
+    }
+
+    /* ── Footer ────────────────────────────────────── */
+    .footer {
+      margin-top: 28px;
+      font-size: 0.7rem;
+      color: #555;
+    }
+
+    /* ── Responsive ────────────────────────────────── */
+    @media (max-width: 400px) {
+      .card {
+        padding: 28px 20px;
+      }
+
+      h1 {
+        font-size: 1.3rem;
+      }
+
+      .btn {
+        padding: 14px 8px;
+        font-size: 0.9rem;
+      }
+    }
+  </style>
+</head>
+
+<body>
+  <div class="card">
+    <h1>ESP8266 LED Controller</h1>
+    <p class="subtitle">WebSocket · Real-Time Control</p>
+
+    <!-- Connection Status Badge -->
+    <div class="connection-status disconnected" id="connectionStatus">
+      <span class="dot"></span>
+      <span id="connectionText">Disconnected</span>
+    </div>
+
+    <!-- LED State Display -->
+    <div class="status-container">
+      <div class="led-icon off" id="ledIcon">💡</div>
+      <p class="status-label">LED Status</p>
+      <p class="status-value off" id="ledState">OFF</p>
+    </div>
+
+    <!-- Control Buttons -->
+    <div class="buttons">
+      <button class="btn btn-on" id="btnOn" onclick="sendCommand('LED_ON')" disabled>
+        ⚡ Turn ON
+      </button>
+      <button class="btn btn-off" id="btnOff" onclick="sendCommand('LED_OFF')" disabled>
+        ⭘ Turn OFF
+      </button>
+    </div>
+
+    <p class="footer">WebSocket Client — Iteration 2</p>
+  </div>
+
+  <script>
+    // ╔══════════════════════════════════════════════════════════╗
+    // ║              CONFIGURATION                               ║
+    // ╚══════════════════════════════════════════════════════════╝
+
+    // ⚠️  UPDATE THIS with the IP address shown in the
+    //     ESP8266 Serial Monitor after it connects to Wi-Fi.
+    const ESP_IP = "10.36.211.33";
+
+    // WebSocket connection URL
+    const WS_URL = `ws://${ESP_IP}:81`;
+
+    // How often to retry the connection when disconnected (ms)
+    const RECONNECT_INTERVAL = 3000;
+
+
+    // ╔══════════════════════════════════════════════════════════╗
+    // ║              DOM REFERENCES                               ║
+    // ╚══════════════════════════════════════════════════════════╝
+
+    const connectionStatusEl = document.getElementById('connectionStatus');
+    const connectionTextEl = document.getElementById('connectionText');
+    const ledIconEl = document.getElementById('ledIcon');
+    const ledStateEl = document.getElementById('ledState');
+    const btnOn = document.getElementById('btnOn');
+    const btnOff = document.getElementById('btnOff');
+
+
+    // ╔══════════════════════════════════════════════════════════╗
+    // ║              WEBSOCKET CLIENT                             ║
+    // ╚══════════════════════════════════════════════════════════╝
+
+    let socket = null;
+    let reconnectTimer = null;
+
+
+    // ── connect() ────────────────────────────────────────────
+    // Creates a new WebSocket connection to the ESP8266 and
+    // registers all event handlers.
+    function connect() {
+      // Clean up any existing connection attempt
+      if (socket) {
+        socket.close();
+      }
+
+      console.log(`[WS] Connecting to ${WS_URL}...`);
+      updateConnectionStatus('reconnecting');
+
+      socket = new WebSocket(WS_URL);
+
+      // ── Connection Opened ──
+      // Fired when the WebSocket handshake succeeds.
+      socket.onopen = function () {
+        console.log('[WS] Connected!');
+        updateConnectionStatus('connected');
+
+        // Enable the buttons now that we're connected
+        btnOn.disabled = false;
+        btnOff.disabled = false;
+
+        // Clear any pending reconnect timer
+        if (reconnectTimer) {
+          clearTimeout(reconnectTimer);
+          reconnectTimer = null;
+        }
+      };
+
+      // ── Message Received ──
+      // Fired when the ESP8266 sends a message.
+      // We expect messages in the format: LED_STATE:ON or LED_STATE:OFF
+      socket.onmessage = function (event) {
+        console.log('[WS] Received:', event.data);
+
+        if (event.data.startsWith('LED_STATE:')) {
+          const state = event.data.split(':')[1];
+          updateLEDDisplay(state);
+        }
+      };
+
+      // ── Connection Closed ──
+      // Fired when the connection is closed (by either side).
+      socket.onclose = function () {
+        console.log('[WS] Connection closed');
+        updateConnectionStatus('disconnected');
+
+        // Disable buttons while disconnected
+        btnOn.disabled = true;
+        btnOff.disabled = true;
+
+        // Schedule a reconnection attempt
+        scheduleReconnect();
+      };
+
+      // ── Connection Error ──
+      // Fired when a WebSocket error occurs.
+      socket.onerror = function (error) {
+        console.error('[WS] Error:', error);
+        // The onclose handler will fire after this,
+        // so reconnection is handled there.
+      };
+    }
+
+
+    // ── sendCommand() ────────────────────────────────────────
+    // Sends a text command to the ESP8266 over WebSocket.
+    // Called when the user clicks a button.
+    function sendCommand(command) {
+      if (socket && socket.readyState === WebSocket.OPEN) {
+        console.log('[WS] Sending:', command);
+        socket.send(command);
+      } else {
+        console.warn('[WS] Cannot send — not connected');
+      }
+    }
+
+
+    // ── scheduleReconnect() ──────────────────────────────────
+    // Waits a few seconds and then tries to reconnect.
+    // This runs automatically whenever the connection drops.
+    function scheduleReconnect() {
+      if (reconnectTimer) return;  // Already scheduled
+
+      console.log(`[WS] Reconnecting in ${RECONNECT_INTERVAL / 1000}s...`);
+      updateConnectionStatus('reconnecting');
+
+      reconnectTimer = setTimeout(function () {
+        reconnectTimer = null;
+        connect();
+      }, RECONNECT_INTERVAL);
+    }
+
+
+    // ╔══════════════════════════════════════════════════════════╗
+    // ║              UI UPDATE FUNCTIONS                          ║
+    // ╚══════════════════════════════════════════════════════════╝
+
+
+    // ── updateLEDDisplay() ───────────────────────────────────
+    // Updates the LED icon and status text based on the state
+    // received from the ESP8266.
+    function updateLEDDisplay(state) {
+      const isOn = (state === 'ON');
+
+      // Update the LED icon
+      ledIconEl.className = 'led-icon ' + (isOn ? 'on' : 'off');
+
+      // Update the status text
+      ledStateEl.textContent = state;
+      ledStateEl.className = 'status-value ' + (isOn ? 'on' : 'off');
+    }
+
+
+    // ── updateConnectionStatus() ─────────────────────────────
+    // Updates the connection badge at the top of the card.
+    //   'connected'    → green badge
+    //   'disconnected' → red badge
+    //   'reconnecting' → yellow pulsing badge
+    function updateConnectionStatus(status) {
+      connectionStatusEl.className = 'connection-status ' + status;
+
+      switch (status) {
+        case 'connected':
+          connectionTextEl.textContent = 'Connected';
+          break;
+        case 'disconnected':
+          connectionTextEl.textContent = 'Disconnected';
+          break;
+        case 'reconnecting':
+          connectionTextEl.textContent = 'Reconnecting...';
+          break;
+      }
+    }
+
+
+    // ╔══════════════════════════════════════════════════════════╗
+    // ║              INITIALIZATION                               ║
+    // ╚══════════════════════════════════════════════════════════╝
+
+    // Start the WebSocket connection as soon as the page loads.
+    connect();
+  </script>
+</body>
+
+</html>

@@ -1,22 +1,48 @@
 /*
  * ============================================================
- *  ESP8266 LED Controller — First IoT Prototype
+ *  ESP8266 LED Controller — Iteration 2
+ *  WebSocket Communication over Home Wi-Fi
  * ============================================================
  *
  *  Board:     ESP-12E / NodeMCU ESP8266
  *  Framework: Arduino
  *
+ *  Architecture:
+ *
+ *    HTML Client (browser on computer)
+ *            │
+ *            │ WebSocket (port 81)
+ *            │
+ *    Home Wi-Fi Router
+ *            │
+ *            │
+ *    ESP8266 (Station Mode)
+ *
  *  What this sketch does:
- *    1. Creates a Wi-Fi Access Point (SSID: ESP8266_LED)
- *    2. Starts an HTTP web server on port 80
- *    3. Serves a mobile-friendly HTML page
- *    4. Lets you toggle the onboard LED from any connected device
+ *    1. Connects to your home Wi-Fi network (Station Mode)
+ *    2. Starts a WebSocket server on port 81
+ *    3. Listens for LED_ON and LED_OFF commands
+ *    4. Broadcasts LED state changes to ALL connected clients
+ *
+ *  What changed from Iteration 1:
+ *    • Removed Access Point mode — now connects to existing Wi-Fi
+ *    • Removed embedded HTML page — client is a separate file
+ *    • Removed HTTP server — replaced with WebSocket server
+ *    • Real-time updates — no more polling or page refreshes
+ *    • Multiple clients — all browsers stay in sync
  *
  *  How to test:
- *    • Upload this sketch to your NodeMCU
- *    • Connect your phone/laptop to the "ESP8266_LED" Wi-Fi
- *    • Open a browser and go to http://192.168.4.1
- *    • Tap the ON / OFF buttons to control the LED
+ *    1. Update WIFI_SSID and WIFI_PASSWORD below
+ *    2. Upload this sketch to your NodeMCU
+ *    3. Open Serial Monitor (115200 baud) — note the IP address
+ *    4. Update the ESP_IP in client/index.html with that IP
+ *    5. Open client/index.html in one or more browser windows
+ *    6. Click ON/OFF and watch all windows update in real time
+ *
+ *  Required Libraries:
+ *    • ESP8266WiFi        (built-in with ESP8266 board package)
+ *    • WebSocketsServer   (install "WebSockets" by Markus Sattler
+ *                          from Arduino Library Manager)
  *
  *  Note: The NodeMCU onboard LED is "active LOW":
  *    • digitalWrite(LED, LOW)  → LED turns ON
@@ -26,10 +52,18 @@
  */
 
 // ── Includes ────────────────────────────────────────────────
-// ESP8266WiFi.h  — handles Wi-Fi functionality (AP mode, station mode, etc.)
-// ESP8266WebServer.h — provides a simple HTTP server that handles routes
+// ESP8266WiFi.h      — handles Wi-Fi (Station Mode connection)
+// WebSocketsServer.h — provides WebSocket server functionality
 #include <ESP8266WiFi.h>
-#include <ESP8266WebServer.h>
+#include <WebSocketsServer.h>
+
+
+// ── Wi-Fi Credentials ──────────────────────────────────────
+// ⚠️  UPDATE THESE with your home Wi-Fi network details.
+//     This is the only configuration you need to change.
+const char* WIFI_SSID     = "YOUR_WIFI_SSID";
+const char* WIFI_PASSWORD = "YOUR_WIFI_PASSWORD";
+
 
 // ── Pin Definition ──────────────────────────────────────────
 // The built-in LED on most NodeMCU boards is connected to GPIO 2.
@@ -37,231 +71,16 @@
 // explicit here for clarity.
 #define LED_PIN LED_BUILTIN   // GPIO 2 on NodeMCU
 
-// ── Access Point Credentials ────────────────────────────────
-// These are the SSID and password for the Wi-Fi network the
-// ESP8266 will create. Any device can connect using these.
-const char* AP_SSID     = "ESP8266_LED";
-const char* AP_PASSWORD = "12345678";
 
 // ── Global Variables ────────────────────────────────────────
 // ledState tracks whether the LED is currently ON or OFF.
 // We start with the LED OFF (HIGH because it's active-low).
 bool ledState = false;   // false = OFF, true = ON
 
-// Create the web server object listening on port 80 (standard HTTP).
-ESP8266WebServer server(80);
-
-
-// ╔══════════════════════════════════════════════════════════╗
-// ║                    HTML PAGE (PROGMEM)                   ║
-// ╠══════════════════════════════════════════════════════════╣
-// ║  The entire web page is stored in program memory         ║
-// ║  (flash) to save precious RAM. We use a raw string       ║
-// ║  literal R"rawliteral(...)rawliteral" so we don't have   ║
-// ║  to escape quotes or special characters.                 ║
-// ║                                                          ║
-// ║  The page contains two placeholders:                     ║
-// ║    %LED_STATE%  — replaced with "ON" or "OFF"            ║
-// ║    %STATE_CLASS% — replaced with "on" or "off" for CSS   ║
-// ╚══════════════════════════════════════════════════════════╝
-
-const char INDEX_HTML[] PROGMEM = R"rawliteral(
-<!DOCTYPE html>
-<html lang="en">
-<head>
-  <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>ESP8266 LED Controller</title>
-  <style>
-    /* ── Reset & Base ─────────────────────────────── */
-    *, *::before, *::after {
-      margin: 0;
-      padding: 0;
-      box-sizing: border-box;
-    }
-
-    body {
-      font-family: 'Segoe UI', system-ui, -apple-system, sans-serif;
-      min-height: 100vh;
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      background: linear-gradient(135deg, #0f0c29, #302b63, #24243e);
-      color: #e0e0e0;
-      padding: 20px;
-    }
-
-    /* ── Card Container ───────────────────────────── */
-    .card {
-      background: rgba(255, 255, 255, 0.06);
-      backdrop-filter: blur(12px);
-      -webkit-backdrop-filter: blur(12px);
-      border: 1px solid rgba(255, 255, 255, 0.1);
-      border-radius: 24px;
-      padding: 40px 36px;
-      width: 100%;
-      max-width: 380px;
-      text-align: center;
-      box-shadow: 0 8px 32px rgba(0, 0, 0, 0.4);
-    }
-
-    /* ── Title ─────────────────────────────────────── */
-    h1 {
-      font-size: 1.6rem;
-      font-weight: 700;
-      margin-bottom: 8px;
-      background: linear-gradient(90deg, #00d2ff, #7b2ff7);
-      -webkit-background-clip: text;
-      -webkit-text-fill-color: transparent;
-      background-clip: text;
-    }
-
-    .subtitle {
-      font-size: 0.85rem;
-      color: #888;
-      margin-bottom: 32px;
-    }
-
-    /* ── LED Status Indicator ─────────────────────── */
-    .status-container {
-      margin-bottom: 36px;
-    }
-
-    .led-icon {
-      width: 80px;
-      height: 80px;
-      border-radius: 50%;
-      margin: 0 auto 16px;
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      font-size: 2rem;
-      transition: all 0.4s ease;
-    }
-
-    .led-icon.on {
-      background: radial-gradient(circle, #ffd700, #ff8c00);
-      box-shadow: 0 0 30px rgba(255, 215, 0, 0.6),
-                  0 0 60px rgba(255, 140, 0, 0.3);
-    }
-
-    .led-icon.off {
-      background: rgba(255, 255, 255, 0.08);
-      box-shadow: 0 0 10px rgba(255, 255, 255, 0.05);
-    }
-
-    .status-label {
-      font-size: 0.8rem;
-      text-transform: uppercase;
-      letter-spacing: 3px;
-      color: #aaa;
-      margin-bottom: 6px;
-    }
-
-    .status-value {
-      font-size: 1.4rem;
-      font-weight: 700;
-      letter-spacing: 1px;
-    }
-
-    .status-value.on {
-      color: #ffd700;
-    }
-
-    .status-value.off {
-      color: #666;
-    }
-
-    /* ── Buttons ───────────────────────────────────── */
-    .buttons {
-      display: flex;
-      gap: 16px;
-    }
-
-    .btn {
-      flex: 1;
-      padding: 16px 12px;
-      border: none;
-      border-radius: 16px;
-      font-size: 1rem;
-      font-weight: 600;
-      cursor: pointer;
-      text-decoration: none;
-      color: #fff;
-      transition: transform 0.15s ease, box-shadow 0.25s ease;
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      gap: 8px;
-    }
-
-    .btn:active {
-      transform: scale(0.95);
-    }
-
-    .btn-on {
-      background: linear-gradient(135deg, #00b894, #00cec9);
-      box-shadow: 0 4px 15px rgba(0, 184, 148, 0.4);
-    }
-
-    .btn-on:hover {
-      box-shadow: 0 6px 25px rgba(0, 184, 148, 0.6);
-    }
-
-    .btn-off {
-      background: linear-gradient(135deg, #e17055, #d63031);
-      box-shadow: 0 4px 15px rgba(214, 48, 49, 0.4);
-    }
-
-    .btn-off:hover {
-      box-shadow: 0 6px 25px rgba(214, 48, 49, 0.6);
-    }
-
-    /* ── Footer ────────────────────────────────────── */
-    .footer {
-      margin-top: 28px;
-      font-size: 0.7rem;
-      color: #555;
-    }
-
-    /* ── Responsive ────────────────────────────────── */
-    @media (max-width: 400px) {
-      .card {
-        padding: 28px 20px;
-      }
-      h1 {
-        font-size: 1.3rem;
-      }
-      .btn {
-        padding: 14px 8px;
-        font-size: 0.9rem;
-      }
-    }
-  </style>
-</head>
-<body>
-  <div class="card">
-    <h1>ESP8266 LED Controller</h1>
-    <p class="subtitle">NodeMCU IoT Prototype</p>
-
-    <div class="status-container">
-      <div class="led-icon %STATE_CLASS%">
-        💡
-      </div>
-      <p class="status-label">LED Status</p>
-      <p class="status-value %STATE_CLASS%">%LED_STATE%</p>
-    </div>
-
-    <div class="buttons">
-      <a href="/on" class="btn btn-on">⚡ Turn ON</a>
-      <a href="/off" class="btn btn-off">⭘ Turn OFF</a>
-    </div>
-
-    <p class="footer">ESP8266 Access Point — 192.168.4.1</p>
-  </div>
-</body>
-</html>
-)rawliteral";
+// Create the WebSocket server on port 81.
+// We use port 81 to avoid conflicts with any HTTP server
+// that might run on port 80 in the future.
+WebSocketsServer webSocket = WebSocketsServer(81);
 
 
 // ╔══════════════════════════════════════════════════════════╗
@@ -269,123 +88,153 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
 // ╚══════════════════════════════════════════════════════════╝
 
 
-// ── setupWiFiAP() ───────────────────────────────────────────
-// Configures the ESP8266 to broadcast its own Wi-Fi network.
-// Any phone, laptop, or tablet can connect to this network
-// and then access the web server.
-void setupWiFiAP() {
+// ── connectToWiFi() ─────────────────────────────────────────
+// Connects the ESP8266 to an existing Wi-Fi network in
+// Station Mode (STA). This is how the ESP8266 joins your
+// home router — just like your phone or laptop does.
+//
+// The function blocks until a connection is established,
+// printing dots to the Serial Monitor as progress indicators.
+void connectToWiFi() {
   Serial.println("\n========================================");
-  Serial.println("  Setting up Wi-Fi Access Point...");
+  Serial.println("  Connecting to Wi-Fi...");
   Serial.println("========================================");
-
-  // WiFi.mode(WIFI_AP) tells the ESP to act ONLY as an
-  // Access Point (not connect to any existing router).
-  WiFi.mode(WIFI_AP);
-
-  // softAP() creates the Access Point with our SSID and password.
-  // The password must be at least 8 characters.
-  WiFi.softAP(AP_SSID, AP_PASSWORD);
-
-  // Retrieve the IP address assigned to the AP interface.
-  // By default this is 192.168.4.1
-  IPAddress apIP = WiFi.softAPIP();
-
-  // Print connection details so the user knows how to connect.
-  Serial.println("  ✓ Access Point started successfully!");
+  Serial.print("  SSID: ");
+  Serial.println(WIFI_SSID);
   Serial.println();
-  Serial.print("  SSID:      ");
-  Serial.println(AP_SSID);
-  Serial.print("  Password:  ");
-  Serial.println(AP_PASSWORD);
-  Serial.print("  IP Address: ");
-  Serial.println(apIP);
+
+  // WiFi.mode(WIFI_STA) tells the ESP to act as a Station
+  // (client) — it connects TO a router instead of creating
+  // its own network.
+  WiFi.mode(WIFI_STA);
+
+  // Begin the connection process using the provided credentials.
+  WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+
+  // Wait until the connection succeeds.
+  // WiFi.status() returns WL_CONNECTED when connected.
+  Serial.print("  ");
+  while (WiFi.status() != WL_CONNECTED) {
+    delay(500);
+    Serial.print(".");
+  }
+
+  // Connection successful — print the details.
+  Serial.println("\n");
+  Serial.println("  ✓ Connected to WiFi!");
   Serial.println();
-  Serial.println("  Open a browser and navigate to:");
-  Serial.print("  http://");
-  Serial.println(apIP);
+  Serial.print("  SSID:        ");
+  Serial.println(WiFi.SSID());
+  Serial.print("  IP Address:  ");
+  Serial.println(WiFi.localIP());
+  Serial.print("  Signal (RSSI): ");
+  Serial.print(WiFi.RSSI());
+  Serial.println(" dBm");
   Serial.println("========================================\n");
 }
 
 
-// ── buildPage() ─────────────────────────────────────────────
-// Takes the HTML template stored in PROGMEM and replaces the
-// placeholder tokens with the actual LED state values.
-// Returns a complete HTML string ready to send to the client.
-String buildPage() {
-  // Read the PROGMEM string into a regular String object
-  String page = FPSTR(INDEX_HTML);
+// ── setLED() ────────────────────────────────────────────────
+// Central function to change the LED state.
+// Updates the physical LED, the state variable, and
+// broadcasts the new state to all WebSocket clients.
+//
+// This ensures that no matter where a state change originates,
+// every connected client always has the correct state.
+void setLED(bool newState) {
+  ledState = newState;
 
-  // Determine the display values based on current LED state
-  String stateText  = ledState ? "ON" : "OFF";
-  String stateClass = ledState ? "on" : "off";
+  // Active-low: LOW = ON, HIGH = OFF
+  digitalWrite(LED_PIN, ledState ? LOW : HIGH);
 
-  // Replace all placeholder tokens in the HTML
-  page.replace("%LED_STATE%",  stateText);
-  page.replace("%STATE_CLASS%", stateClass);
+  // Build the broadcast message
+  String stateMsg = ledState ? "LED_STATE:ON" : "LED_STATE:OFF";
 
-  return page;
+  Serial.print("[LED] State changed → ");
+  Serial.println(ledState ? "ON" : "OFF");
+
+  // Broadcast the new state to ALL connected WebSocket clients.
+  // broadcastTXT sends a text message to every client at once.
+  Serial.print("[WS]  Broadcasting: ");
+  Serial.println(stateMsg);
+
+  webSocket.broadcastTXT(stateMsg);
 }
 
 
-// ── handleRoot() ────────────────────────────────────────────
-// Called when a client visits the root URL ("/").
-// Builds the HTML page with the current LED state and sends
-// it back to the client's browser.
-void handleRoot() {
-  Serial.println("[REQUEST] GET /");
-  server.send(200, "text/html", buildPage());
+// ── onWebSocketEvent() ──────────────────────────────────────
+// This callback is triggered whenever a WebSocket event occurs.
+// Events include: new connections, disconnections, and
+// incoming messages.
+//
+// Parameters:
+//   clientNum — the index of the client (0, 1, 2, ...)
+//   type      — the type of event (connected, disconnected, text, etc.)
+//   payload   — the data received (for text messages)
+//   length    — the length of the payload
+void onWebSocketEvent(uint8_t clientNum, WStype_t type, uint8_t* payload, size_t length) {
+  switch (type) {
+
+    // ── Client Disconnected ──
+    case WStype_DISCONNECTED:
+      Serial.printf("[WS] Client #%u disconnected\n", clientNum);
+      break;
+
+    // ── New Client Connected ──
+    case WStype_CONNECTED:
+      {
+        // Get the IP address of the newly connected client.
+        IPAddress clientIP = webSocket.remoteIP(clientNum);
+        Serial.printf("[WS] Client #%u connected from %s\n", clientNum, clientIP.toString().c_str());
+
+        // Immediately send the current LED state to the new client
+        // so their UI shows the correct state right away.
+        String currentState = ledState ? "LED_STATE:ON" : "LED_STATE:OFF";
+        webSocket.sendTXT(clientNum, currentState);
+        Serial.printf("[WS] Sent current state to client #%u: %s\n", clientNum, currentState.c_str());
+      }
+      break;
+
+    // ── Text Message Received ──
+    case WStype_TEXT:
+      {
+        // Convert the payload to a String for easy comparison.
+        String message = String((char*)payload);
+        Serial.printf("[WS] Received from client #%u: %s\n", clientNum, message.c_str());
+
+        // Process the command
+        if (message == "LED_ON") {
+          setLED(true);
+        }
+        else if (message == "LED_OFF") {
+          setLED(false);
+        }
+        else {
+          Serial.printf("[WS] Unknown command: %s\n", message.c_str());
+        }
+      }
+      break;
+
+    // ── Other Events (binary, ping, pong, error) ──
+    default:
+      break;
+  }
 }
 
 
-// ── handleLEDOn() ───────────────────────────────────────────
-// Called when a client visits "/on".
-// Turns the LED ON (active-low, so we write LOW),
-// updates the state variable, and redirects to the main page.
-void handleLEDOn() {
-  Serial.println("[REQUEST] GET /on  → LED ON");
+// ── setupWebSocket() ────────────────────────────────────────
+// Initializes the WebSocket server and registers the event
+// callback function.
+void setupWebSocket() {
+  webSocket.begin();
+  webSocket.onEvent(onWebSocketEvent);
 
-  ledState = true;                 // Update our state tracker
-  digitalWrite(LED_PIN, LOW);      // Active-low: LOW = LED ON
-
-  // Redirect the browser back to the main page so the user
-  // sees the updated status without a manual refresh.
-  server.sendHeader("Location", "/");
-  server.send(303);                // 303 = "See Other" redirect
-}
-
-
-// ── handleLEDOff() ──────────────────────────────────────────
-// Called when a client visits "/off".
-// Turns the LED OFF (active-low, so we write HIGH),
-// updates the state variable, and redirects to the main page.
-void handleLEDOff() {
-  Serial.println("[REQUEST] GET /off → LED OFF");
-
-  ledState = false;                // Update our state tracker
-  digitalWrite(LED_PIN, HIGH);     // Active-low: HIGH = LED OFF
-
-  // Redirect back to the main page
-  server.sendHeader("Location", "/");
-  server.send(303);
-}
-
-
-// ── setupWebServer() ────────────────────────────────────────
-// Registers the URL routes and starts the HTTP server.
-// After this, the ESP listens for incoming HTTP requests.
-void setupWebServer() {
-  // Register route handlers:
-  //   "/"    → serves the main HTML page
-  //   "/on"  → turns the LED on and redirects
-  //   "/off" → turns the LED off and redirects
-  server.on("/",    handleRoot);
-  server.on("/on",  handleLEDOn);
-  server.on("/off", handleLEDOff);
-
-  // Start listening for connections
-  server.begin();
-
-  Serial.println("[SERVER] HTTP server started on port 80");
+  Serial.println("[WS] WebSocket server started on port 81");
+  Serial.println("[WS] Clients should connect to:");
+  Serial.print("[WS]   ws://");
+  Serial.print(WiFi.localIP());
+  Serial.println(":81");
+  Serial.println();
 }
 
 
@@ -396,8 +245,8 @@ void setupWebServer() {
 
 // ── setup() ─────────────────────────────────────────────────
 // Runs once when the board powers on or resets.
-// We initialize Serial communication, configure the LED pin,
-// set up the Wi-Fi Access Point, and start the web server.
+// We initialize Serial, configure the LED, connect to Wi-Fi,
+// and start the WebSocket server.
 void setup() {
   // Start serial communication at 115200 baud for debug output.
   // Make sure your Serial Monitor is set to the same baud rate.
@@ -406,8 +255,8 @@ void setup() {
 
   Serial.println("\n\n");
   Serial.println("╔══════════════════════════════════════╗");
-  Serial.println("║   ESP8266 LED Controller - v1.0      ║");
-  Serial.println("║   First IoT Prototype                ║");
+  Serial.println("║   ESP8266 LED Controller - v2.0      ║");
+  Serial.println("║   WebSocket + Station Mode           ║");
   Serial.println("╚══════════════════════════════════════╝");
 
   // Configure the LED pin as an output so we can control it.
@@ -417,21 +266,24 @@ void setup() {
   // Remember: active-low means HIGH = OFF.
   digitalWrite(LED_PIN, HIGH);
 
-  // Set up the Wi-Fi Access Point
-  setupWiFiAP();
+  // Connect to the home Wi-Fi network
+  connectToWiFi();
 
-  // Set up the HTTP web server and routes
-  setupWebServer();
+  // Start the WebSocket server
+  setupWebSocket();
 
-  Serial.println("[READY] System initialized. Waiting for connections...\n");
+  Serial.println("[READY] System initialized. Waiting for WebSocket connections...\n");
 }
 
 
 // ── loop() ──────────────────────────────────────────────────
-// Runs continuously after setup(). We call server.handleClient()
-// on every iteration to check for and process incoming HTTP
-// requests. This is a blocking/polling approach — simple and
-// perfect for beginners.
+// Runs continuously after setup(). We call webSocket.loop()
+// on every iteration to process WebSocket events (new
+// connections, incoming messages, disconnections, etc.).
+//
+// Unlike the HTTP approach in Iteration 1, there is no
+// polling here. The WebSocket connection is persistent —
+// messages flow in both directions instantly.
 void loop() {
-  server.handleClient();
+  webSocket.loop();
 }
