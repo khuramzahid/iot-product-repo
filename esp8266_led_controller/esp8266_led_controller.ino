@@ -1,7 +1,7 @@
 /*
  * ============================================================
- *  ESP8266 LED Controller — Iteration 4
- *  mDNS Device Discovery (Zero-Configuration Networking)
+ *  ESP8266 LED Controller — Iteration 5
+ *  OTA (Over-the-Air) Firmware Updates
  * ============================================================
  *
  *  Board:     ESP-12E / NodeMCU ESP8266
@@ -31,7 +31,7 @@
  *      Home Wi-Fi Router
  *            │
  *            │
- *      ESP8266 (Station Mode + mDNS)
+ *      ESP8266 (Station Mode + mDNS + OTA)
  *
  *  What this sketch does:
  *    1. Reads Wi-Fi credentials from EEPROM on boot
@@ -40,16 +40,49 @@
  *    4. In Normal Mode: runs WebSocket server for real-time LED control
  *    5. Advertises hostname via mDNS so clients use "iot-led.local"
  *    6. Provides factory reset via HTTP endpoint, BOOT button, or RESET button
+ *    7. Accepts OTA firmware uploads via HTTP POST /update
+ *    8. Reports firmware version and device info via GET /device-info
  *
- *  What changed from Iteration 3:
- *    • Added mDNS (Multicast DNS) for automatic device discovery
- *    • HTML client now connects via hostname instead of hardcoded IP
- *    • Captive portal success page now shows the mDNS hostname
- *    • Added startMDNS() and printNetworkInfo() helper functions
- *    • No fallback discovery — mDNS only (intentional simplicity)
+ *  What changed from Iteration 4:
+ *    • Added OTA firmware update via HTTP POST /update endpoint
+ *    • Added firmware version constant (FIRMWARE_VERSION)
+ *    • Added GET /device-info endpoint for version reporting
+ *    • WebSocket connections close gracefully during OTA
+ *    • LED commands are blocked while OTA is in progress
+ *    • Added build.sh script for compiling firmware binaries
+ *
+ *  How to build the firmware binary:
+ *    Option A — Using the build script (recommended):
+ *      1. Install arduino-cli (see build.sh for instructions)
+ *      2. Run: ./build.sh
+ *      3. Binary is at: build/esp8266_led_controller.ino.bin
+ *
+ *    Option B — Using the Arduino IDE:
+ *      1. Open this sketch in Arduino IDE
+ *      2. Select Board: NodeMCU 1.0 (ESP-12E Module)
+ *      3. Sketch → Export Compiled Binary
+ *      4. The .bin file appears in the sketch folder
+ *
+ *  How to upload firmware via OTA (after first USB flash):
+ *    1. Build the firmware binary (see above)
+ *    2. Open client/index.html in your browser
+ *    3. Scroll down to "Firmware Update" section
+ *    4. Click "Choose Firmware" and select the .bin file
+ *    5. Click "Upload Firmware"
+ *    6. Watch the progress bar — the device will reboot automatically
+ *    7. The HTML client will reconnect and show the new version
+ *
+ *  How to upload firmware via USB (first time only):
+ *    Option A — Using the build script:
+ *      ./build.sh --upload
+ *      ./build.sh --upload --port /dev/ttyUSB0
+ *
+ *    Option B — Using the Arduino IDE:
+ *      1. Select the correct port under Tools → Port
+ *      2. Click Upload (→ arrow button)
  *
  *  How to test:
- *    1. Upload this sketch to your NodeMCU
+ *    1. Upload this sketch to your NodeMCU (USB for first time)
  *    2. Open Serial Monitor (115200 baud)
  *    3. On first boot, you'll see "Provisioning Mode" in Serial
  *    4. On your phone/laptop, connect to Wi-Fi: "ESP8266-Setup" (password: 12345678)
@@ -58,8 +91,8 @@
  *    6. Select your home Wi-Fi from the dropdown and enter the password
  *    7. The ESP will connect, display the hostname, and restart
  *    8. Open client/index.html — it connects via iot-led.local automatically
- *    9. No need to edit any IP address!
- *   10. Click ON/OFF and watch all windows update in real time
+ *    9. Click ON/OFF and watch all windows update in real time
+ *   10. Try an OTA update using the Firmware Update section
  *
  *  How to factory reset:
  *    • Method 1: Press the physical RESET button on the board
@@ -73,6 +106,7 @@
  *    • ESP8266mDNS        (built-in with ESP8266 board package)
  *    • EEPROM             (built-in with ESP8266 board package)
  *    • DNSServer          (built-in with ESP8266 board package)
+ *    • Updater            (built-in with ESP8266 board package)
  *    • WebSocketsServer   (install "WebSockets" by Markus Sattler
  *                          from Arduino Library Manager)
  *
@@ -90,8 +124,10 @@
 #include <EEPROM.h>
 #include <DNSServer.h>
 #include <WebSocketsServer.h>
+#include <Updater.h>            // OTA firmware update via flash write
 
 // ── Constants & Configuration ───────────────────────────────
+const char* FIRMWARE_VERSION = "1.0.0";   // Bump this on each release
 const char* AP_SSID      = "ESP8266-Setup";
 const char* AP_PASSWORD  = "12345678";
 const char* MDNS_HOSTNAME = "iot-led";    // Advertised as iot-led.local
@@ -114,6 +150,7 @@ DeviceMode currentMode = MODE_NORMAL;
 
 bool ledState = false;       // false = OFF, true = ON
 bool pendingRestart = false; // Flag to restart gracefully in loop()
+bool otaInProgress = false;  // True during OTA — blocks LED commands
 
 DNSServer dnsServer;
 ESP8266WebServer httpServer(80);
@@ -486,6 +523,15 @@ void onWebSocketEvent(uint8_t clientNum, WStype_t type, uint8_t* payload, size_t
     case WStype_TEXT: {
         String message = String((char*)payload);
         Serial.printf("[WS] Received: %s\n", message.c_str());
+
+        // Reject LED commands during OTA to prevent interference
+        // with the flash write process.
+        if (otaInProgress) {
+          Serial.println("[WS] Command rejected — OTA update in progress");
+          webSocket.sendTXT(clientNum, "OTA_IN_PROGRESS");
+          break;
+        }
+
         if (message == "LED_ON") setLED(true);
         else if (message == "LED_OFF") setLED(false);
       } break;
@@ -515,14 +561,192 @@ void handleFactoryReset() {
 // Add CORS handler for preflight requests
 void handleOptions() {
   httpServer.sendHeader("Access-Control-Allow-Origin", "*");
-  httpServer.sendHeader("Access-Control-Allow-Methods", "POST, OPTIONS");
+  httpServer.sendHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
   httpServer.sendHeader("Access-Control-Allow-Headers", "*");
   httpServer.send(204);
 }
 
+
+// ╔══════════════════════════════════════════════════════════╗
+// ║              DEVICE INFO ENDPOINT                        ║
+// ╚══════════════════════════════════════════════════════════╝
+
+// ── handleDeviceInfo() ──────────────────────────────────────
+// Returns JSON with device name, firmware version, and hostname.
+// The HTML client calls this on connect to display the version.
+//
+// GET /device-info
+// Response: {"deviceName":"...","firmwareVersion":"1.0.0","hostname":"iot-led.local"}
+void handleDeviceInfo() {
+  Serial.println("[HTTP] Device info requested");
+
+  String json = "{";
+  json += "\"deviceName\":\"ESP8266 LED Controller\",";
+  json += "\"firmwareVersion\":\"" + String(FIRMWARE_VERSION) + "\",";
+  json += "\"hostname\":\"" + String(MDNS_HOSTNAME) + ".local\"";
+  json += "}";
+
+  httpServer.sendHeader("Access-Control-Allow-Origin", "*");
+  httpServer.send(200, "application/json", json);
+}
+
+
+// ╔══════════════════════════════════════════════════════════╗
+// ║              OTA FIRMWARE UPDATE                          ║
+// ╚══════════════════════════════════════════════════════════╝
+//
+// OTA (Over-the-Air) updates allow uploading new firmware via
+// the local network instead of USB. The HTML client POSTs a
+// .bin file to /update, which is streamed directly to flash
+// memory without buffering in RAM.
+//
+// Flow:
+//   1. Client sends POST /update with the .bin file
+//   2. handleOTAUpload() receives data chunk-by-chunk
+//   3. Each chunk is written to flash via Update.write()
+//   4. After the last chunk, Update.end() finalizes
+//   5. handleOTAResult() sends the HTTP response
+//   6. The device reboots with the new firmware
+//
+// Safety:
+//   - WebSocket connections are closed before writing begins
+//   - LED commands are blocked via the otaInProgress flag
+//   - If the update fails, the old firmware continues running
+
+// ── handleOTAUpload() ───────────────────────────────────────
+// Called repeatedly by ESP8266WebServer as multipart upload
+// data arrives. Each call delivers one chunk of the firmware.
+// We stream directly to flash — no RAM buffering needed.
+void handleOTAUpload() {
+  HTTPUpload& upload = httpServer.upload();
+
+  switch (upload.status) {
+
+    case UPLOAD_FILE_START: {
+      // ── Upload Starting ──
+      // The client has begun sending the firmware file.
+      // We close WebSocket connections to free memory and
+      // prevent interference during the flash write.
+      Serial.println("\n========================================");
+      Serial.println("  OTA Update Requested");
+      Serial.println("========================================");
+      Serial.printf("[OTA] Filename: %s\n", upload.filename.c_str());
+
+      otaInProgress = true;
+
+      // Gracefully disconnect all WebSocket clients
+      webSocket.disconnect();
+      Serial.println("[OTA] WebSocket connections closed");
+
+      // Get the total firmware size from the Content-Length header.
+      // This tells Update how much flash to allocate.
+      uint32_t maxSketchSpace = (ESP.getFreeSketchSpace() - 0x1000) & 0xFFFFF000;
+      Serial.printf("[OTA] Available flash space: %u bytes\n", maxSketchSpace);
+
+      if (!Update.begin(maxSketchSpace)) {
+        Serial.println("[OTA] ERROR: Not enough flash space!");
+        Update.printError(Serial);
+      }
+    } break;
+
+    case UPLOAD_FILE_WRITE: {
+      // ── Receiving Data ──
+      // Write each chunk directly to flash as it arrives.
+      // This avoids buffering the entire firmware in RAM.
+      if (Update.write(upload.buf, upload.currentSize) != upload.currentSize) {
+        Serial.println("[OTA] ERROR: Flash write failed!");
+        Update.printError(Serial);
+      } else {
+        // Print progress percentage
+        static uint32_t totalReceived = 0;
+        totalReceived += upload.currentSize;
+        // Progress is approximate since we don't know total size here
+        Serial.printf("[OTA] Received: %u bytes\n", totalReceived);
+      }
+    } break;
+
+    case UPLOAD_FILE_END: {
+      // ── Upload Complete ──
+      // Finalize the update. Update.end(true) sets the new
+      // firmware as the boot image.
+      if (Update.end(true)) {
+        Serial.printf("[OTA] Firmware Update Complete! Total: %u bytes\n", upload.totalSize);
+        Serial.println("[OTA] Device will restart...");
+      } else {
+        Serial.println("[OTA] ERROR: Firmware validation failed!");
+        Update.printError(Serial);
+        otaInProgress = false;
+      }
+      Serial.println("========================================\n");
+    } break;
+
+    case UPLOAD_FILE_ABORTED: {
+      // ── Upload Aborted ──
+      // The client disconnected or an error occurred mid-transfer.
+      Update.end();
+      otaInProgress = false;
+      Serial.println("[OTA] Upload aborted!");
+      Serial.println("========================================\n");
+    } break;
+
+    default:
+      break;
+  }
+}
+
+// ── handleOTAResult() ───────────────────────────────────────
+// Called after the upload handler finishes. Sends the HTTP
+// response back to the client indicating success or failure.
+void handleOTAResult() {
+  httpServer.sendHeader("Access-Control-Allow-Origin", "*");
+
+  if (Update.hasError()) {
+    // Update failed — send error details
+    String errorMsg = Update.getErrorString();
+    Serial.printf("[OTA] Sending error response: %s\n", errorMsg.c_str());
+
+    String json = "{\"status\":\"error\",\"message\":\"" + errorMsg + "\"}";
+    httpServer.send(500, "application/json", json);
+    otaInProgress = false;
+  } else {
+    // Update succeeded — send success and schedule restart
+    Serial.println("[OTA] Sending success response");
+    httpServer.send(200, "application/json",
+      "{\"status\":\"success\",\"message\":\"Firmware updated successfully\"}");
+    pendingRestart = true;
+  }
+}
+
+// ── initializeOTAEndpoints() ────────────────────────────────
+// Registers the OTA firmware update endpoint on the HTTP server.
+//
+// ESP8266WebServer uses a two-handler pattern for file uploads:
+//   1st handler (handleOTAResult): runs AFTER the upload completes
+//   2nd handler (handleOTAUpload): called for each data chunk
+//
+// This is organized so authentication can easily be added
+// in a future iteration by wrapping handleOTAResult.
+void initializeOTAEndpoints() {
+  httpServer.on("/update", HTTP_POST, handleOTAResult, handleOTAUpload);
+  httpServer.on("/update", HTTP_OPTIONS, handleOptions);
+  Serial.println("[OTA] OTA update endpoint registered: POST /update");
+}
+
+
 void startHTTPServer() {
+  // Route table:
+  //   GET  /device-info    → Device name, firmware version, hostname
+  //   POST /factory-reset  → Clear EEPROM and restart
+  //   POST /update         → OTA firmware upload
+  //   OPTIONS (any)        → CORS preflight
+  httpServer.on("/device-info", HTTP_GET, handleDeviceInfo);
+  httpServer.on("/device-info", HTTP_OPTIONS, handleOptions);
   httpServer.on("/factory-reset", HTTP_POST, handleFactoryReset);
   httpServer.on("/factory-reset", HTTP_OPTIONS, handleOptions);
+
+  // Register OTA endpoints
+  initializeOTAEndpoints();
+
   httpServer.begin();
   Serial.println("[HTTP] Web server started on port 80");
 }
@@ -589,9 +813,11 @@ void setup() {
 
   Serial.println("\n\n");
   Serial.println("╔══════════════════════════════════════╗");
-  Serial.println("║   ESP8266 LED Controller - v4.0      ║");
-  Serial.println("║   mDNS Device Discovery              ║");
+  Serial.println("║   ESP8266 LED Controller - v5.0      ║");
+  Serial.println("║   OTA Firmware Updates               ║");
   Serial.println("╚══════════════════════════════════════╝");
+  Serial.print("  Firmware Version: ");
+  Serial.println(FIRMWARE_VERSION);
 
   pinMode(LED_PIN, OUTPUT);
   digitalWrite(LED_PIN, HIGH); // OFF
