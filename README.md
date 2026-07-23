@@ -1,400 +1,406 @@
 # Prompt for Antigravity IDE
 
-You are implementing **Iteration 5** of an ESP8266-based IoT project. **Do not rewrite the project from scratch.** Extend the existing implementation while preserving all current functionality.
+You are implementing **Iteration 6** of an ESP8266-based IoT project. **Do not rewrite the project from scratch.** Extend the existing implementation while preserving all current functionality.
 
 The current project already supports:
 
-* Captive portal Wi-Fi provisioning
+* Wi-Fi provisioning using a captive portal
 * EEPROM credential storage
 * mDNS device discovery
 * HTTP server
 * WebSocket server
-* External HTML client
+* Browser-based HTML client
 * Real-time LED control
+* OTA firmware updates
 * Factory reset
-* Automatic WebSocket reconnection
 
-This iteration focuses on enabling **Over-the-Air (OTA) firmware updates**.
+This iteration introduces **MQTT** while **retaining the existing WebSocket architecture**.
+
+The goal is to demonstrate how MQTT can complement an existing IoT application rather than replace it.
 
 ---
 
 # Objective
 
-The goal of this iteration is to allow firmware updates to be performed over the local Wi-Fi network without connecting the ESP8266 to the computer via USB.
+Integrate an MQTT broker into the project.
 
-The workflow should be:
+Both the ESP8266 and the HTML client should connect to the same MQTT broker.
 
-```text
-Arduino IDE
-        │
-        ▼
-Compile Firmware (.bin)
-        │
-        ▼
-HTML Client
-        │
-Select Firmware File
-        │
-        ▼
-Upload via HTTP
-        │
-        ▼
-ESP8266
-        │
-Validate Firmware
-        │
-Write to Flash
-        │
-Reboot
-        │
-Reconnect
-```
+The LED state should remain synchronized regardless of whether commands originate from WebSockets or MQTT.
 
-The update process should occur entirely over the local network.
+The project should continue to support direct WebSocket communication while using MQTT as a fallback transport for the HTML client.
 
 ---
 
-# Scope
+# MQTT Broker
 
-Implement OTA firmware updates using the existing HTTP server.
+Use HiveMQ Cloud.
 
-Do **not** use ArduinoOTA, which requires the Arduino IDE's built-in OTA upload mechanism.
+For this project:
 
-Instead, implement an HTTP-based firmware upload that allows the browser-based HTML client to upload a compiled `.bin` firmware image.
-
-The OTA process should integrate cleanly with the existing firmware architecture.
-
----
-
-# Firmware Requirements
-
-## OTA Endpoint
-
-Add a new HTTP endpoint.
-
-Example:
-
-```text
-POST /update
-```
-
-This endpoint should:
-
-* Receive the uploaded firmware image.
-* Stream the firmware to flash memory.
-* Validate the upload.
-* Return a success or failure response.
-* Restart the ESP8266 automatically after a successful update.
-
-Use the ESP8266 `Update` library.
-
-Avoid buffering the entire firmware in RAM.
-
-Firmware should be written incrementally as data is received.
-
----
-
-# Update Safety
-
-Before starting an update:
-
-* Stop accepting new WebSocket connections.
-* Close existing WebSocket connections gracefully.
-* Reject any new LED control requests.
-
-During the update:
-
-* Do not perform normal device operations.
-* Keep memory usage low.
-* Report upload progress.
-
----
-
-# Version Information
-
-Introduce firmware versioning.
-
-Define the firmware version in one place.
+* Hard-code the MQTT broker URL.
+* Hard-code the MQTT broker ports (8883 for ESP8266, 8884 for HTML Client WebSockets).
+* Authentication is required (Username and Password).
+* TLS/SSL is required for both the ESP8266 and HTML Client.
 
 Example:
 
 ```cpp
-const char* FIRMWARE_VERSION = "1.0.0";
+const char* MQTT_HOST = "your-cluster.s1.eu.hivemq.cloud";
+const uint16_t MQTT_PORT = 8883;
+const char* MQTT_USER = "your_username";
+const char* MQTT_PASSWORD = "your_password";
 ```
 
-Expose the version through the existing `/device-info` endpoint (or create one if it does not already exist).
+The same configuration should be used in the HTML client (but using port 8884 for Secure WebSockets).
 
-Example JSON:
-
-```json
-{
-    "deviceName": "Living Room Lamp",
-    "firmwareVersion": "1.0.0",
-    "hostname": "iot-led.local"
-}
-```
-
-The HTML client should display the current firmware version.
+Do not implement dynamic MQTT configuration in this iteration.
 
 ---
 
-# HTML Client
+# Topic Structure
 
-Extend the existing desktop HTML client.
+Each ESP device should communicate using a **unique MQTT topic**.
 
-Preserve all existing functionality.
-
-Add a new section:
-
-```text
-Firmware Update
-
-Current Version:
-1.0.0
-
-Choose Firmware
-
-[ Select File ]
-
-Upload
-```
-
-The file selector should accept:
-
-```text
-.bin
-```
-
-firmware files only.
-
----
-
-# Upload Progress
-
-Display upload progress.
+To allow the HTML client to connect to MQTT even when the device is not on the same local network, **hardcode a unique Device ID** in both the ESP8266 firmware and the HTML client.
 
 Example:
 
 ```text
-Uploading...
-
-15%
-
-38%
-
-62%
-
-91%
-
-100%
+iot/<device-id>/command
+iot/<device-id>/state
 ```
 
-A progress bar is preferred.
+or an equivalent topic hierarchy.
 
-Disable all other controls during the update.
+The implementation should be structured so that multiple ESP devices can coexist without interfering with one another.
 
 ---
 
-# Success Handling
+# ESP8266 MQTT Client
 
-After a successful upload:
+The ESP8266 should:
 
-Display:
+* Connect to the MQTT broker during startup.
+* Automatically reconnect if the MQTT connection is lost.
+* Subscribe to its unique command topic.
+* Publish LED state changes to its unique state topic.
 
-```text
-Firmware uploaded successfully.
-
-Device is restarting...
-```
-
-After reboot:
-
-The HTML client should automatically reconnect using the existing reconnect logic.
-
-Once reconnected:
-
-Retrieve the firmware version again.
-
-Display the updated version.
+The MQTT connection should operate independently of the WebSocket server.
 
 ---
 
-# Failure Handling
+# HTML Client MQTT
 
-If the update fails:
+Update the existing HTML client.
 
-Display an informative error.
+The HTML client should:
 
-Examples:
+* Connect to the same HiveMQ broker.
+* Subscribe to the ESP8266's state topic.
+* Receive state updates in real time.
+* Update the UI immediately when MQTT messages arrive.
 
-```text
-Firmware validation failed.
-```
+The HTML client should continue supporting WebSocket communication.
 
-```text
-Upload interrupted.
-```
-
-```text
-Insufficient flash space.
-```
-
-The device should continue running the previous firmware whenever possible.
+To easily demonstrate the MQTT fallback behavior, add a **WebSocket Toggle Switch** to the UI that allows the user to manually disable the WebSocket connection. When disabled, the client should disconnect the WebSocket and seamlessly fall back to publishing commands via MQTT.
 
 ---
 
-# Firmware File
+# Command Flow
 
-The HTML client should not build firmware.
+When the user presses:
 
-Instead, assume the firmware has already been compiled on the development computer.
+```
+Turn ON
+```
 
-The user workflow should be:
+or
 
-1. Build firmware in Arduino IDE.
-2. Export compiled binary.
-3. Open HTML client.
-4. Select the generated `.bin` file.
-5. Upload to the ESP8266.
+```
+Turn OFF
+```
 
-No automatic compilation is required.
+the HTML client should first determine whether the WebSocket connection is currently established.
+
+## Case 1 — WebSocket Connected
+
+If the WebSocket connection is active:
+
+* Send the command using WebSocket.
+* Do not publish the command to MQTT.
+
+This preserves the existing low-latency local communication path.
 
 ---
 
-# Browser Implementation
+## Case 2 — WebSocket Disconnected
 
-Use modern browser APIs.
+If the WebSocket connection is unavailable:
 
-Use:
+Publish the command to the MQTT command topic instead.
 
-* HTML File Input
-* JavaScript
-* XMLHttpRequest or Fetch API with upload progress support
+Example payload:
 
-Avoid external JavaScript libraries.
+```text
+LED_ON
+```
 
-Everything should remain self-contained.
+or
+
+```text
+LED_OFF
+```
+
+No WebSocket command should be attempted in this case.
 
 ---
 
-# HTTP Responses
+# ESP8266 Command Processing
 
-Return meaningful HTTP status codes.
+The ESP8266 should respond to commands received from:
 
-Examples:
+* WebSocket
+* MQTT
 
-```text
-200 OK
+Both transports should use the same internal command handler.
+
+Avoid duplicating LED control logic.
+
+Suggested function:
+
+```cpp
+processLedCommand(command, source);
 ```
 
-Successful upload.
+where `source` identifies:
 
-```text
-400 Bad Request
-```
-
-Invalid firmware.
-
-```text
-500 Internal Server Error
-```
-
-Flash write failure.
+* WebSocket
+* MQTT
 
 ---
 
-# Security
+# State Publishing
 
-This iteration should remain suitable for a trusted local development environment.
+Whenever the LED state changes, regardless of how the change occurred:
 
-Do not implement authentication yet.
+* WebSocket
+* MQTT
+* Future physical button
+* Future automation
 
-However:
+the ESP8266 should immediately publish the new state to its MQTT state topic.
 
-Organize the OTA implementation so authentication can easily be added in a future iteration.
+Example payload:
+
+```text
+ON
+```
+
+or
+
+```text
+OFF
+```
+
+This ensures all MQTT subscribers remain synchronized.
+
+---
+
+# WebSocket Behaviour
+
+Preserve all existing WebSocket functionality.
+
+Whenever the LED state changes:
+
+* Continue broadcasting to all connected WebSocket clients.
+
+Do not replace WebSockets with MQTT.
+
+Both communication mechanisms should coexist.
+
+---
+
+# HTML Client Synchronization
+
+The HTML client should update the UI whenever the LED state changes through either:
+
+* WebSocket
+* MQTT
+
+The displayed LED state should always reflect the latest device state.
+
+---
+
+# Connection Status
+
+Extend the connection status display.
+
+Display both:
+
+```
+WebSocket:
+Connected
+Disconnected
+
+MQTT:
+Connected
+Disconnected
+Connecting...
+```
+
+These should be shown independently.
 
 ---
 
 # Serial Debugging
 
-Provide detailed logs.
+The ESP8266 should clearly indicate the source of every received command.
 
-Example:
+Examples:
 
-```text
-OTA Update Requested
+```
+Received LED_ON via WebSocket
 
-Receiving Firmware...
-
-Writing Flash...
-
-25%
-
-50%
-
-75%
-
-100%
-
-Firmware Update Complete
-
-Restarting...
+Received LED_OFF via MQTT
 ```
 
-If an error occurs:
+Whenever the LED state changes:
 
-```text
-OTA Failed
-
-Flash Write Error
 ```
+Publishing state:
+
+Topic:
+iot/device123/state
+
+Payload:
+ON
+```
+
+Connection messages:
+
+```
+Connecting to MQTT...
+
+Connected.
+
+Subscribed:
+
+iot/device123/command
+```
+
+Reconnect messages:
+
+```
+MQTT Connection Lost
+
+Reconnecting...
+```
+
+---
+
+# MQTT Reconnection
+
+Implement automatic MQTT reconnection.
+
+If the broker becomes unavailable:
+
+* Continue attempting reconnection periodically.
+* Resubscribe to all required topics after reconnecting.
+
+The WebSocket server should continue operating during MQTT outages.
+
+---
+
+# Browser Implementation
+
+Use MQTT over WebSockets so the browser can communicate directly with HiveMQ.
+
+Do not require any custom backend server.
+
+Use a standard browser-compatible MQTT JavaScript client.
+
+Document any required JavaScript library.
 
 ---
 
 # Code Organization
 
-Encapsulate OTA functionality.
+Encapsulate MQTT functionality.
 
 Suggested functions:
 
-* initializeOTAEndpoints()
-* handleOTAUpload()
-* beginFirmwareUpdate()
-* processFirmwareChunk()
-* finalizeFirmwareUpdate()
+ESP8266
 
-Keep OTA code separate from LED control logic.
+* connectToMQTT()
+* reconnectMQTT()
+* subscribeTopics()
+* publishLedState()
+* handleMQTTMessage()
+* processLedCommand()
+
+HTML Client
+
+* connectMQTT()
+* reconnectMQTT()
+* subscribeMQTTTopics()
+* publishCommand()
+* handleMQTTState()
+
+Avoid scattering MQTT logic throughout the project.
 
 ---
 
 # Documentation
 
-Update the project documentation.
+Update the documentation.
 
 Explain:
 
-* What OTA firmware updates are.
-* Advantages over USB programming.
-* How the firmware image is generated.
-* How to export a compiled binary from the Arduino IDE.
-* How the browser uploads the firmware.
-* Why the device automatically reboots.
-* Why WebSocket connections are temporarily closed during the update.
+* What MQTT is.
+* Publish/Subscribe architecture.
+* Broker.
+* Topics.
+* Why MQTT complements WebSockets.
+* Why WebSockets remain the preferred communication method when available.
+* Why MQTT is used as a fallback.
+* Why each device uses its own topic hierarchy.
+
+Include an architecture diagram similar to:
+
+```
+                HiveMQ Broker
+                /           \
+               /             \
+         HTML Client      ESP8266
+              │               │
+         MQTT Publish     MQTT Subscribe
+         MQTT Subscribe   MQTT Publish
+              │               │
+              └─────── MQTT ───────┘
+
+HTML Client
+      │
+      │ WebSocket (Preferred)
+      ▼
+ESP8266
+```
 
 ---
 
 # Required Libraries
 
-Use only libraries available with the ESP8266 Arduino Core whenever possible.
+List all required libraries.
 
-Expected libraries include:
+Expected firmware libraries include:
 
-* ESP8266WebServer
-* Update
+* PubSubClient
 * ESP8266WiFi
+* ESP8266WebServer
+* WebSocketsServer
 * ESP8266mDNS
 
-Do not introduce unnecessary third-party dependencies.
+For the HTML client, use a browser-compatible MQTT over WebSockets library and document how it is included.
 
 ---
 
@@ -404,13 +410,13 @@ Provide:
 
 1. Updated ESP8266 firmware.
 2. Updated `client/index.html`.
-3. OTA upload endpoint implementation.
-4. Browser-based firmware upload implementation.
-5. Upload progress UI.
-6. Firmware version reporting.
-7. Updated `/device-info` endpoint (if required).
-8. Documentation describing the OTA workflow.
-9. Testing instructions.
-10. List of required libraries.
+3. MQTT integration.
+4. Topic hierarchy implementation.
+5. MQTT reconnection logic.
+6. WebSocket fallback implementation.
+7. Updated connection status UI.
+8. Updated documentation explaining the MQTT architecture.
+9. Testing instructions demonstrating both communication paths.
+10. List of all required Arduino and JavaScript libraries.
 
-**Important:** Preserve all existing functionality, including captive portal provisioning, EEPROM storage, mDNS discovery, WebSocket-based LED control, factory reset, and automatic reconnection. The OTA implementation should integrate cleanly into the existing architecture.
+**Important:** Preserve all existing functionality, including captive portal provisioning, EEPROM credential storage, mDNS discovery, OTA firmware updates, WebSocket-based LED control, factory reset, and automatic reconnection. MQTT should be introduced as an additional communication layer that complements the existing architecture while showcasing the differences between direct device communication (WebSockets) and broker-based messaging (MQTT).

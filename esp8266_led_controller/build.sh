@@ -153,6 +153,11 @@ if ! arduino-cli lib list 2>/dev/null | grep -q "WebSockets"; then
   arduino-cli lib install "WebSockets"
 fi
 
+if ! arduino-cli lib list 2>/dev/null | grep -q "PubSubClient"; then
+  print_warn "Installing PubSubClient library..."
+  arduino-cli lib install "PubSubClient"
+fi
+
 print_ok "All required libraries installed"
 
 # ── Step 4: Compile ──────────────────────────────────────────

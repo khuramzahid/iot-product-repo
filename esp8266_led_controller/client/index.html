@@ -40,6 +40,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>ESP8266 LED Controller</title>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/paho-mqtt/1.1.0/paho-mqtt.min.js"></script>
   <style>
     /* ── Reset & Base ─────────────────────────────── */
     *,
@@ -420,6 +421,68 @@
       display: none !important;
     }
 
+    /* ── Toggle Switch ──────────────────────────────── */
+    .toggle-container {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin: 16px 0;
+      background: rgba(255, 255, 255, 0.04);
+      padding: 12px 16px;
+      border-radius: 12px;
+    }
+
+    .toggle-label {
+      font-size: 0.9rem;
+      font-weight: 600;
+      color: #ccc;
+    }
+
+    .switch {
+      position: relative;
+      display: inline-block;
+      width: 50px;
+      height: 26px;
+    }
+
+    .switch input {
+      opacity: 0;
+      width: 0;
+      height: 0;
+    }
+
+    .slider {
+      position: absolute;
+      cursor: pointer;
+      top: 0;
+      left: 0;
+      right: 0;
+      bottom: 0;
+      background-color: rgba(255, 255, 255, 0.1);
+      transition: .4s;
+      border-radius: 26px;
+    }
+
+    .slider:before {
+      position: absolute;
+      content: "";
+      height: 18px;
+      width: 18px;
+      left: 4px;
+      bottom: 4px;
+      background-color: white;
+      transition: .4s;
+      border-radius: 50%;
+    }
+
+    input:checked + .slider {
+      background: linear-gradient(135deg, #00b894, #00cec9);
+    }
+
+    input:checked + .slider:before {
+      transform: translateX(24px);
+    }
+
     /* ── Responsive ────────────────────────────────── */
     @media (max-width: 400px) {
       .card {
@@ -443,10 +506,16 @@
     <h1>ESP8266 LED Controller</h1>
     <p class="subtitle">WebSocket · Real-Time Control</p>
 
-    <!-- Connection Status Badge -->
-    <div class="connection-status disconnected" id="connectionStatus">
-      <span class="dot"></span>
-      <span id="connectionText">Disconnected</span>
+    <!-- Connection Status Badges -->
+    <div style="display: flex; gap: 10px; justify-content: center; margin-bottom: 28px;">
+      <div class="connection-status disconnected" id="wsConnectionStatus" style="margin-bottom: 0;">
+        <span class="dot"></span>
+        <span id="wsConnectionText">WS: Disconnected</span>
+      </div>
+      <div class="connection-status disconnected" id="mqttConnectionStatus" style="margin-bottom: 0;">
+        <span class="dot"></span>
+        <span id="mqttConnectionText">MQTT: Disconnected</span>
+      </div>
     </div>
 
     <!-- LED State Display -->
@@ -467,6 +536,15 @@
     </div>
 
     <div style="height: 1px; background: rgba(255,255,255,0.1); margin: 24px 0;"></div>
+
+    <!-- WebSocket Toggle -->
+    <div class="toggle-container">
+      <span class="toggle-label">Enable WebSocket</span>
+      <label class="switch">
+        <input type="checkbox" id="wsToggle" checked onchange="toggleWebSocket()">
+        <span class="slider"></span>
+      </label>
+    </div>
 
     <button class="btn btn-reset" id="btnReset" onclick="factoryReset()">
       ⚠️ Factory Reset Device
@@ -519,13 +597,26 @@
     // How often to retry the connection when disconnected (ms)
     const RECONNECT_INTERVAL = 3000;
 
+    // MQTT Configuration
+    const MQTT_BROKER = "6f47e0c2d52b468b8260eab7dae9544a.s1.eu.hivemq.cloud";
+    const MQTT_PORT = 8884; // WebSocket TLS port for HiveMQ Cloud
+    const MQTT_USER = "HIVEMQ_TEST_USER"; // Replace with your HiveMQ Username
+    const MQTT_PASSWORD = "12345678"; // Replace with your HiveMQ Password
+
+    // Device ID — must match the deviceId in the ESP8266 firmware
+    const DEVICE_ID = "1234567890123456";
+    const MQTT_COMMAND_TOPIC = `iot/${DEVICE_ID}/command`;
+    const MQTT_STATE_TOPIC = `iot/${DEVICE_ID}/state`;
+
 
     // ╔══════════════════════════════════════════════════════════╗
     // ║              DOM REFERENCES                               ║
     // ╚══════════════════════════════════════════════════════════╝
 
-    const connectionStatusEl = document.getElementById('connectionStatus');
-    const connectionTextEl = document.getElementById('connectionText');
+    const wsConnectionStatusEl = document.getElementById('wsConnectionStatus');
+    const wsConnectionTextEl = document.getElementById('wsConnectionText');
+    const mqttConnectionStatusEl = document.getElementById('mqttConnectionStatus');
+    const mqttConnectionTextEl = document.getElementById('mqttConnectionText');
     const ledIconEl = document.getElementById('ledIcon');
     const ledStateEl = document.getElementById('ledState');
     const btnOn = document.getElementById('btnOn');
@@ -554,12 +645,50 @@
 
     let socket = null;
     let reconnectTimer = null;
+    let wsEnabled = true;
+
+    function toggleWebSocket() {
+      const toggle = document.getElementById('wsToggle');
+      wsEnabled = toggle.checked;
+      
+      if (wsEnabled) {
+        connect();
+      } else {
+        if (socket) {
+          // Temporarily override onclose so we don't trigger auto-reconnect
+          socket.onclose = function () {
+            console.log('[WS] Connection closed manually');
+            updateWSConnectionStatus('disconnected');
+            updateButtonState();
+          };
+          socket.close();
+          socket = null;
+        }
+        if (reconnectTimer) {
+          clearTimeout(reconnectTimer);
+          reconnectTimer = null;
+        }
+        updateWSConnectionStatus('disconnected');
+        updateButtonState();
+      }
+    }
+
+    function updateButtonState() {
+      const wsReady = socket && socket.readyState === WebSocket.OPEN;
+      const mqttReady = mqttClient !== null && mqttClient.isConnected();
+      const canSend = (wsReady || mqttReady) && !otaInProgress;
+
+      btnOn.disabled = !canSend;
+      btnOff.disabled = !canSend;
+    }
 
 
     // ── connect() ────────────────────────────────────────────
     // Creates a new WebSocket connection to the ESP8266 and
     // registers all event handlers.
     function connect() {
+      if (!wsEnabled) return;
+
       // Clean up any existing connection attempt
       if (socket) {
         socket.close();
@@ -579,8 +708,7 @@
         updateConnectionStatus('connected');
 
         // Enable the buttons now that we're connected
-        btnOn.disabled = false;
-        btnOff.disabled = false;
+        updateButtonState();
 
         // Fetch the current firmware version from the device
         fetchDeviceInfo();
@@ -620,15 +748,14 @@
 
         if (otaInProgress) {
           // During OTA, show "restarting" instead of "disconnected"
-          updateConnectionStatus('reconnecting');
-          connectionTextEl.textContent = 'Device Restarting...';
+          updateWSConnectionStatus('reconnecting');
+          wsConnectionTextEl.textContent = 'WS: Device Restarting...';
         } else {
-          updateConnectionStatus('disconnected');
+          updateWSConnectionStatus('disconnected');
         }
 
-        // Disable buttons while disconnected
-        btnOn.disabled = true;
-        btnOff.disabled = true;
+        // Disable buttons while disconnected if MQTT also not available
+        updateButtonState();
 
         // Schedule a reconnection attempt
         scheduleReconnect();
@@ -640,7 +767,7 @@
       // or the device is unreachable on the network.
       socket.onerror = function (error) {
         console.error('[WS] Error — hostname resolution or connection failed:', error);
-        updateConnectionStatus('failed');
+        updateWSConnectionStatus('failed');
         // The onclose handler will fire after this,
         // so reconnection is handled there.
       };
@@ -654,8 +781,13 @@
       if (socket && socket.readyState === WebSocket.OPEN) {
         console.log('[WS] Sending:', command);
         socket.send(command);
+      } else if (mqttClient !== null && mqttClient.isConnected()) {
+        console.log('[MQTT] Sending fallback command:', command);
+        const message = new Paho.Message(command);
+        message.destinationName = MQTT_COMMAND_TOPIC;
+        mqttClient.send(message);
       } else {
-        console.warn('[WS] Cannot send — not connected');
+        console.warn('[CMD] Cannot send — neither WS nor MQTT is connected');
       }
     }
 
@@ -664,10 +796,11 @@
     // Waits a few seconds and then tries to reconnect.
     // This runs automatically whenever the connection drops.
     function scheduleReconnect() {
+      if (!wsEnabled) return; // Do not reconnect if disabled
       if (reconnectTimer) return;  // Already scheduled
 
       console.log(`[WS] Reconnecting in ${RECONNECT_INTERVAL / 1000}s...`);
-      updateConnectionStatus('reconnecting');
+      updateWSConnectionStatus('reconnecting');
 
       reconnectTimer = setTimeout(function () {
         reconnectTimer = null;
@@ -696,38 +829,58 @@
     }
 
 
-    // ── updateConnectionStatus() ─────────────────────────────
+    // ── updateWSConnectionStatus() ─────────────────────────────
     // Updates the connection badge at the top of the card.
-    //   'connected'    → green badge
-    //   'disconnected' → red badge
-    //   'reconnecting' → yellow pulsing badge
-    function updateConnectionStatus(status) {
-      // Map status to CSS class (resolving and failed reuse
-      // existing visual styles for consistency)
+    function updateWSConnectionStatus(status) {
       const classMap = {
-        'resolving':    'reconnecting',   // yellow pulsing
-        'connected':    'connected',      // green
-        'disconnected': 'disconnected',   // red
-        'reconnecting': 'reconnecting',   // yellow pulsing
-        'failed':       'disconnected'    // red
+        'resolving': 'reconnecting',
+        'connected': 'connected',
+        'disconnected': 'disconnected',
+        'reconnecting': 'reconnecting',
+        'failed': 'disconnected'
       };
-      connectionStatusEl.className = 'connection-status ' + (classMap[status] || status);
+      wsConnectionStatusEl.className = 'connection-status ' + (classMap[status] || status);
 
       switch (status) {
         case 'resolving':
-          connectionTextEl.textContent = 'Resolving Device...';
+          wsConnectionTextEl.textContent = 'WS: Resolving...';
           break;
         case 'connected':
-          connectionTextEl.textContent = 'Connected';
+          wsConnectionTextEl.textContent = 'WS: Connected';
           break;
         case 'disconnected':
-          connectionTextEl.textContent = 'Disconnected';
+          wsConnectionTextEl.textContent = 'WS: Disconnected';
           break;
         case 'reconnecting':
-          connectionTextEl.textContent = 'Reconnecting...';
+          wsConnectionTextEl.textContent = 'WS: Reconnecting...';
           break;
         case 'failed':
-          connectionTextEl.textContent = 'Connection Failed';
+          wsConnectionTextEl.textContent = 'WS: Failed';
+          break;
+      }
+    }
+
+    function updateMQTTConnectionStatus(status) {
+      const classMap = {
+        'connected': 'connected',
+        'disconnected': 'disconnected',
+        'reconnecting': 'reconnecting',
+        'failed': 'disconnected'
+      };
+      mqttConnectionStatusEl.className = 'connection-status ' + (classMap[status] || status);
+
+      switch (status) {
+        case 'connected':
+          mqttConnectionTextEl.textContent = 'MQTT: Connected';
+          break;
+        case 'disconnected':
+          mqttConnectionTextEl.textContent = 'MQTT: Disconnected';
+          break;
+        case 'reconnecting':
+          mqttConnectionTextEl.textContent = 'MQTT: Connecting...';
+          break;
+        case 'failed':
+          mqttConnectionTextEl.textContent = 'MQTT: Failed';
           break;
       }
     }
@@ -910,8 +1063,12 @@
     // Disables or enables all interactive controls.
     // Called during OTA to prevent interference with the update.
     function lockControls(locked) {
-      btnOn.disabled = locked;
-      btnOff.disabled = locked;
+      if (locked) {
+        btnOn.disabled = true;
+        btnOff.disabled = true;
+      } else {
+        updateButtonState();
+      }
       btnReset.disabled = locked;
       btnUpload.disabled = locked;
       firmwareFileEl.disabled = locked;
@@ -950,11 +1107,155 @@
 
 
     // ╔══════════════════════════════════════════════════════════╗
+    // ║              MQTT CLIENT                                  ║
+    // ╚══════════════════════════════════════════════════════════╝
+
+    let mqttClient = null;
+    let mqttReconnectTimer = null;
+
+    function initMQTTClient() {
+      const clientId = "html_" + Math.random().toString(16).substring(2, 10);
+
+      console.log(
+        `[MQTT] Creating client — broker: ${MQTT_BROKER}, port: ${MQTT_PORT}, clientId: ${clientId}`
+      );
+
+      mqttClient = new Paho.Client(
+        MQTT_BROKER,
+        Number(MQTT_PORT),
+        "/mqtt",
+        clientId
+      );
+
+      mqttClient.onConnectionLost = function (responseObject) {
+        console.warn(
+          "[MQTT] Connection lost:",
+          responseObject.errorMessage,
+          "(code:",
+          responseObject.errorCode,
+          ")"
+        );
+
+        updateMQTTConnectionStatus("disconnected");
+        updateButtonState();
+        scheduleMQTTReconnect();
+      };
+
+      mqttClient.onMessageArrived = function (message) {
+        console.log(
+          "[MQTT] Message on",
+          message.destinationName,
+          "→",
+          message.payloadString
+        );
+
+        if (message.destinationName === MQTT_STATE_TOPIC) {
+          updateLEDDisplay(message.payloadString);
+        }
+      };
+
+      mqttClient.connect({
+        userName: MQTT_USER,
+        password: MQTT_PASSWORD,
+        useSSL: true,             // HiveMQ Cloud requires TLS
+        reconnect: false,         // You already implement your own reconnect logic
+
+        onSuccess: function () {
+          console.log("[MQTT] Connected");
+
+          updateMQTTConnectionStatus("connected");
+          updateButtonState();
+
+          mqttClient.subscribe(MQTT_STATE_TOPIC, {
+            qos: 1,
+            onSuccess: function () {
+              console.log("[MQTT] Subscribed:", MQTT_STATE_TOPIC);
+            },
+            onFailure: function (err) {
+              console.error("[MQTT] Subscribe failed:", err);
+            }
+          });
+        },
+
+        onFailure: function (err) {
+          console.error("[MQTT] Connection failed:", err);
+
+          updateMQTTConnectionStatus("disconnected");
+          updateButtonState();
+
+          scheduleMQTTReconnect();
+        }
+      });
+    }
+
+    function connectMQTT() {
+      // Create the client on first call
+      if (!mqttClient) {
+        initMQTTClient();
+      }
+
+      // Don't reconnect if already connected
+      if (mqttClient.isConnected()) {
+        console.log("[MQTT] Already connected, skipping.");
+        return;
+      }
+
+      updateMQTTConnectionStatus('reconnecting');
+      console.log(`[MQTT] Connecting to wss://${MQTT_BROKER}:${MQTT_PORT}/mqtt ...`);
+      console.log(`[MQTT] Using credentials — user: ${MQTT_USER}`);
+
+      const options = {
+        timeout: 10,
+        useSSL: true,
+        userName: MQTT_USER,
+        password: MQTT_PASSWORD,
+        onSuccess: function () {
+          console.log("[MQTT] ✓ Connected successfully!");
+          updateMQTTConnectionStatus('connected');
+          mqttClient.subscribe(MQTT_STATE_TOPIC);
+          console.log("[MQTT] Subscribed to:", MQTT_STATE_TOPIC);
+          updateButtonState();
+        },
+        onFailure: function (context, errorCode, errorMessage) {
+          console.error(`[MQTT] ✗ Connection failed — code: ${errorCode}, message: ${errorMessage}`);
+          updateMQTTConnectionStatus('failed');
+          updateButtonState();
+          scheduleMQTTReconnect();
+        }
+      };
+
+      try {
+        mqttClient.connect(options);
+      } catch (e) {
+        console.error("[MQTT] Exception during connect:", e);
+        updateMQTTConnectionStatus('failed');
+        scheduleMQTTReconnect();
+      }
+    }
+
+    function scheduleMQTTReconnect() {
+      if (mqttReconnectTimer) return;
+      console.log(`[MQTT] Will retry in ${RECONNECT_INTERVAL / 1000}s...`);
+      mqttReconnectTimer = setTimeout(function () {
+        mqttReconnectTimer = null;
+        connectMQTT();
+      }, RECONNECT_INTERVAL);
+    }
+
+
+    // ╔══════════════════════════════════════════════════════════╗
     // ║              INITIALIZATION                               ║
     // ╚══════════════════════════════════════════════════════════╝
 
+    // Note: connect() replaces socket references with WS references.
+    function updateConnectionStatus(status) { updateWSConnectionStatus(status); }
+
     // Start the WebSocket connection as soon as the page loads.
     connect();
+
+    // Start MQTT connection immediately — no dependency on WebSocket or device discovery.
+    // The DEVICE_ID and topics are hardcoded to match the firmware.
+    connectMQTT();
   </script>
 </body>
 

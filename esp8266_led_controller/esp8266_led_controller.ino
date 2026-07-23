@@ -125,12 +125,18 @@
 #include <DNSServer.h>
 #include <WebSocketsServer.h>
 #include <Updater.h>            // OTA firmware update via flash write
+#include <PubSubClient.h>       // MQTT client
+
 
 // ── Constants & Configuration ───────────────────────────────
 const char* FIRMWARE_VERSION = "1.0.0";   // Bump this on each release
 const char* AP_SSID      = "ESP8266-Setup";
 const char* AP_PASSWORD  = "12345678";
 const char* MDNS_HOSTNAME = "iot-led";    // Advertised as iot-led.local
+const char* MQTT_HOST    = "6f47e0c2d52b468b8260eab7dae9544a.s1.eu.hivemq.cloud";
+const uint16_t MQTT_PORT = 8883;
+const char* MQTT_USER    = "HIVEMQ_TEST_USER"; // Replace with your HiveMQ Username
+const char* MQTT_PASSWORD = "12345678"; // Replace with your HiveMQ Password
 
 #define LED_PIN          LED_BUILTIN  // GPIO 2 on NodeMCU
 #define RESET_BUTTON_PIN 0            // GPIO 0 on NodeMCU (FLASH/BOOT button)
@@ -155,6 +161,15 @@ bool otaInProgress = false;  // True during OTA — blocks LED commands
 DNSServer dnsServer;
 ESP8266WebServer httpServer(80);
 WebSocketsServer webSocket = WebSocketsServer(81);
+
+#include <WiFiClientSecure.h>
+
+WiFiClientSecure wifiClient;
+PubSubClient mqttClient(wifiClient);
+String deviceId="1234567890123456";
+String mqttCommandTopic="iot/1234567890123456/command";
+String mqttStateTopic="iot/1234567890123456/state";
+unsigned long lastMQTTReconnectAttempt = 0;
 
 String storedSSID = "";
 String storedPass = "";
@@ -499,15 +514,86 @@ void printNetworkInfo() {
   Serial.println("========================================\n");
 }
 
-// ── WebSocket Functions (From Iteration 2) ──────────────────
-void setLED(bool newState) {
-  ledState = newState;
-  digitalWrite(LED_PIN, ledState ? LOW : HIGH);
+// ── LED & MQTT Functions ────────────────────────────────────
+void publishLedState() {
   String stateMsg = ledState ? "LED_STATE:ON" : "LED_STATE:OFF";
-  Serial.print("[LED] State changed → ");
-  Serial.println(ledState ? "ON" : "OFF");
+  // 1. Broadcast via WebSocket
   webSocket.broadcastTXT(stateMsg);
+  
+  // 2. Publish via MQTT
+  if (mqttClient.connected()) {
+    String payload = ledState ? "ON" : "OFF";
+    mqttClient.publish(mqttStateTopic.c_str(), payload.c_str());
+    Serial.println("[MQTT] Publishing state:");
+    Serial.println("Topic: " + mqttStateTopic);
+    Serial.println("Payload: " + payload);
+  }
 }
+
+void processLedCommand(String command, String source) {
+  Serial.print("[COMMAND] Received ");
+  Serial.print(command);
+  Serial.print(" via ");
+  Serial.println(source);
+  
+  if (command == "LED_ON" || command == "ON") {
+    ledState = true;
+  } else if (command == "LED_OFF" || command == "OFF") {
+    ledState = false;
+  } else {
+    return;
+  }
+  
+  digitalWrite(LED_PIN, ledState ? LOW : HIGH);
+  
+  publishLedState();
+}
+
+void handleMQTTMessage(char* topic, byte* payload, unsigned int length) {
+  String message;
+  for (unsigned int i = 0; i < length; i++) {
+    message += (char)payload[i];
+  }
+  
+  if (String(topic) == mqttCommandTopic) {
+    if (!otaInProgress) {
+      processLedCommand(message, "MQTT");
+    } else {
+      Serial.println("[MQTT] Command rejected — OTA update in progress");
+    }
+  }
+}
+
+void connectToMQTT() {
+  if (!mqttClient.connected()) {
+    Serial.println("[MQTT] Connecting to MQTT...");
+    if (mqttClient.connect(deviceId.c_str(), MQTT_USER, MQTT_PASSWORD)) {
+      Serial.println("[MQTT] Connected.");
+      mqttClient.subscribe(mqttCommandTopic.c_str());
+      Serial.println("[MQTT] Subscribed:");
+      Serial.println(mqttCommandTopic);
+      // Publish current state immediately upon connecting
+      publishLedState();
+    } else {
+      Serial.print("[MQTT] Failed, rc=");
+      Serial.println(mqttClient.state());
+    }
+  }
+}
+
+void reconnectMQTT() {
+  unsigned long now = millis();
+  if (!mqttClient.connected()) {
+    if (now - lastMQTTReconnectAttempt > 5000) {
+      lastMQTTReconnectAttempt = now;
+      Serial.println("[MQTT] MQTT Connection Lost");
+      Serial.println("[MQTT] Reconnecting...");
+      connectToMQTT();
+    }
+  }
+}
+
+// ── WebSocket Functions (From Iteration 2) ──────────────────
 
 void onWebSocketEvent(uint8_t clientNum, WStype_t type, uint8_t* payload, size_t length) {
   switch (type) {
@@ -532,8 +618,9 @@ void onWebSocketEvent(uint8_t clientNum, WStype_t type, uint8_t* payload, size_t
           break;
         }
 
-        if (message == "LED_ON") setLED(true);
-        else if (message == "LED_OFF") setLED(false);
+        if (message == "LED_ON" || message == "LED_OFF") {
+          processLedCommand(message, "WebSocket");
+        }
       } break;
     default:
       break;
@@ -583,7 +670,8 @@ void handleDeviceInfo() {
   String json = "{";
   json += "\"deviceName\":\"ESP8266 LED Controller\",";
   json += "\"firmwareVersion\":\"" + String(FIRMWARE_VERSION) + "\",";
-  json += "\"hostname\":\"" + String(MDNS_HOSTNAME) + ".local\"";
+  json += "\"hostname\":\"" + String(MDNS_HOSTNAME) + ".local\",";
+  json += "\"deviceId\":\"" + deviceId + "\"";
   json += "}";
 
   httpServer.sendHeader("Access-Control-Allow-Origin", "*");
@@ -837,6 +925,14 @@ void setup() {
       // 5. Print all network info (IP, hostname, SSID)
       printNetworkInfo();
 
+      // 5.5 Setup MQTT
+      wifiClient.setInsecure(); // Required for port 8883 (TLS)
+      // Note: deviceId, mqttCommandTopic, and mqttStateTopic are now hardcoded at the top of the file
+      
+      mqttClient.setServer(MQTT_HOST, MQTT_PORT);
+      mqttClient.setCallback(handleMQTTMessage);
+      connectToMQTT();
+
       // 6. Start servers
       startWebSocketServer();
       startHTTPServer();
@@ -867,5 +963,12 @@ void loop() {
     MDNS.update();
     webSocket.loop();
     httpServer.handleClient();
+    
+    if (WiFi.status() == WL_CONNECTED) {
+      if (!mqttClient.connected()) {
+        reconnectMQTT();
+      }
+      mqttClient.loop();
+    }
   }
 }

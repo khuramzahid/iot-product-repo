@@ -2,7 +2,59 @@
 
 ## Project Overview
 
-This project implements a Wi-Fi-connected LED controller using the ESP8266 (NodeMCU) microcontroller. It features captive portal Wi-Fi provisioning, real-time WebSocket LED control, mDNS device discovery, factory reset, and OTA firmware updates.
+This project implements a Wi-Fi-connected LED controller using the ESP8266 (NodeMCU) microcontroller. It features captive portal Wi-Fi provisioning, real-time WebSocket LED control, MQTT fallback communication, mDNS device discovery, factory reset, and OTA firmware updates.
+
+---
+
+## MQTT Fallback Architecture
+
+### What is MQTT?
+
+MQTT (Message Queuing Telemetry Transport) is a lightweight messaging protocol designed for IoT devices. It uses a **Publish/Subscribe** architecture:
+- Devices don't connect to each other directly.
+- Instead, they connect to a central server called a **Broker** (e.g., HiveMQ).
+- Devices **publish** messages to specific **topics**.
+- Devices **subscribe** to topics to receive messages published by others.
+
+### Why MQTT Complements WebSockets
+
+In this project, WebSockets remain the **preferred** communication method when available. WebSockets provide a direct, low-latency connection between the HTML client and the ESP8266 on the local network.
+
+However, MQTT is introduced as a robust **fallback**:
+- If the WebSocket connection drops (e.g., network interference, or the client is not on the same local network but the device has internet access), the HTML client automatically falls back to publishing commands via MQTT.
+- Both the ESP8266 and the HTML client connect to the same external HiveMQ broker.
+- The ESP8266 processes commands received from both WebSockets and MQTT using the same internal logic, ensuring seamless operation regardless of the transport layer used.
+
+### Architecture Diagram
+
+```
+                HiveMQ Broker
+                /           \
+               /             \
+         HTML Client      ESP8266
+              │               │
+         MQTT Publish     MQTT Subscribe
+         MQTT Subscribe   MQTT Publish
+              │               │
+              └─────── MQTT ───────┘
+
+HTML Client
+      │
+      │ WebSocket (Preferred)
+      ▼
+ESP8266
+```
+
+### Topic Hierarchy
+
+To ensure multiple ESP8266 devices can coexist on the same MQTT broker without interfering with one another, each device uses a **unique topic hierarchy**. 
+
+The device derives its unique ID from its Wi-Fi MAC address (e.g., `esp8266_AABBCCDDEEFF`).
+
+- **Command Topic:** `iot/<device-id>/command` (ESP8266 subscribes, HTML Client publishes)
+- **State Topic:** `iot/<device-id>/state` (ESP8266 publishes, HTML Client subscribes)
+
+The HTML client learns this topic hierarchy dynamically by fetching it from the ESP8266's `/device-info` HTTP endpoint upon initial connection.
 
 ---
 
@@ -149,7 +201,8 @@ Returns device information including firmware version.
 {
   "deviceName": "ESP8266 LED Controller",
   "firmwareVersion": "1.0.0",
-  "hostname": "iot-led.local"
+  "hostname": "iot-led.local",
+  "deviceId": "esp8266_5CXXXXXX"
 }
 ```
 
@@ -190,6 +243,8 @@ Clears stored Wi-Fi credentials and restarts the device in Setup Mode.
 | DNSServer | Built-in with ESP8266 board package | Automatic |
 | Updater | Built-in with ESP8266 board package | Automatic |
 | WebSockets | By Markus Sattler | Arduino Library Manager or `arduino-cli lib install "WebSockets"` |
+| PubSubClient | By Nick O'Leary | Arduino Library Manager or `arduino-cli lib install "PubSubClient"` |
+| Paho MQTT | Eclipse Foundation | Included in `index.html` via CDN |
 
 ---
 
@@ -236,11 +291,20 @@ Clears stored Wi-Fi credentials and restarts the device in Setup Mode.
 2. During upload, verify all LED buttons and Factory Reset are disabled
 3. After completion (success or failure), verify controls are re-enabled
 
-### Test 6: Existing Functionality
+### Test 6: MQTT Fallback
 
-After OTA, verify all previous features still work:
+1. Connect to the device via the HTML client. Verify both "WS" and "MQTT" show as "Connected".
+2. Turn the LED ON/OFF and verify it works.
+3. Simulate a WebSocket failure (e.g., by changing the `WS_URL` in the browser console, or disconnecting the device from mDNS).
+4. Verify the WS connection shows "Disconnected" or "Reconnecting...".
+5. Click the ON/OFF buttons — they should still work, sending commands via MQTT!
+6. Check the Serial Monitor; it should indicate: `[COMMAND] Received LED_ON via MQTT`.
+
+### Test 7: Existing Functionality
+
+After OTA and MQTT integration, verify all previous features still work:
 - LED ON/OFF via WebSocket
-- Real-time state sync across multiple browser windows
+- Real-time state sync across multiple browser windows via both transports
 - Factory Reset
 - mDNS hostname resolution
 
