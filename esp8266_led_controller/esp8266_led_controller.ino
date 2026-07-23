@@ -1,46 +1,79 @@
 /*
  * ============================================================
- *  ESP8266 LED Controller — Iteration 2
- *  WebSocket Communication over Home Wi-Fi
+ *  ESP8266 LED Controller — Iteration 3
+ *  WiFi Provisioning via Captive Portal + EEPROM Storage
  * ============================================================
  *
  *  Board:     ESP-12E / NodeMCU ESP8266
  *  Framework: Arduino
  *
- *  Architecture:
+ *  Architecture (Dual-Mode):
  *
- *    HTML Client (browser on computer)
+ *    SETUP MODE (first boot / after factory reset):
+ *
+ *      Phone / Laptop
+ *            │
+ *            │ Connects to ESP8266-Setup AP
+ *            │
+ *      ESP8266 (Access Point + Captive Portal)
+ *            │
+ *            │ User selects home Wi-Fi + enters password
+ *            │
+ *      Saves to EEPROM → Restarts
+ *
+ *    NORMAL MODE (credentials saved):
+ *
+ *      HTML Client (browser on computer)
  *            │
  *            │ WebSocket (port 81)
  *            │
- *    Home Wi-Fi Router
+ *      Home Wi-Fi Router
  *            │
  *            │
- *    ESP8266 (Station Mode)
+ *      ESP8266 (Station Mode)
  *
  *  What this sketch does:
- *    1. Connects to your home Wi-Fi network (Station Mode)
- *    2. Starts a WebSocket server on port 81
- *    3. Listens for LED_ON and LED_OFF commands
- *    4. Broadcasts LED state changes to ALL connected clients
+ *    1. Reads Wi-Fi credentials from EEPROM on boot
+ *    2. If credentials exist → connects to home Wi-Fi (Normal Mode)
+ *    3. If no credentials  → starts Access Point + Captive Portal (Setup Mode)
+ *    4. In Normal Mode: runs WebSocket server for real-time LED control
+ *    5. Provides factory reset via HTTP endpoint, BOOT button, or RESET button
  *
- *  What changed from Iteration 1:
- *    • Removed Access Point mode — now connects to existing Wi-Fi
- *    • Removed embedded HTML page — client is a separate file
- *    • Removed HTTP server — replaced with WebSocket server
- *    • Real-time updates — no more polling or page refreshes
- *    • Multiple clients — all browsers stay in sync
+ *  What changed from Iteration 2:
+ *    • Removed hardcoded WIFI_SSID / WIFI_PASSWORD constants
+ *    • Added EEPROM storage for persistent Wi-Fi credentials
+ *    • Added SoftAP + Captive Portal for first-boot provisioning
+ *    • Added Wi-Fi network scanning (dropdown in portal)
+ *    • Added DNSServer for automatic captive portal detection
+ *    • Added HTTP server on port 80 (factory reset endpoint)
+ *    • Added factory reset: HTTP POST, BOOT button hold, or RESET button
+ *    • Added "Factory Reset" button to the external HTML client
  *
  *  How to test:
- *    1. Update WIFI_SSID and WIFI_PASSWORD below
- *    2. Upload this sketch to your NodeMCU
- *    3. Open Serial Monitor (115200 baud) — note the IP address
- *    4. Update the ESP_IP in client/index.html with that IP
- *    5. Open client/index.html in one or more browser windows
- *    6. Click ON/OFF and watch all windows update in real time
+ *    1. Upload this sketch to your NodeMCU
+ *    2. Open Serial Monitor (115200 baud)
+ *    3. On first boot, you'll see "Provisioning Mode" in Serial
+ *    4. On your phone/laptop, connect to Wi-Fi: "ESP8266-Setup" (password: 12345678)
+ *    5. A captive portal page should appear automatically
+ *       (if not, open http://192.168.4.1 in your browser)
+ *    6. Select your home Wi-Fi from the dropdown and enter the password
+ *    7. The ESP will connect, display the assigned IP, and restart
+ *    8. Note the IP address shown on the success page
+ *    9. Update the ESP_IP in client/index.html with that IP
+ *   10. Open client/index.html in one or more browser windows
+ *   11. Click ON/OFF and watch all windows update in real time
+ *
+ *  How to factory reset:
+ *    • Method 1: Press the physical RESET button on the board
+ *    • Method 2: Hold the BOOT/FLASH button for 3 seconds during power-on
+ *    • Method 3: Click "Factory Reset" in the HTML client
+ *    After any reset, the ESP enters Setup Mode again.
  *
  *  Required Libraries:
  *    • ESP8266WiFi        (built-in with ESP8266 board package)
+ *    • ESP8266WebServer   (built-in with ESP8266 board package)
+ *    • EEPROM             (built-in with ESP8266 board package)
+ *    • DNSServer          (built-in with ESP8266 board package)
  *    • WebSocketsServer   (install "WebSockets" by Markus Sattler
  *                          from Arduino Library Manager)
  *
@@ -52,238 +85,498 @@
  */
 
 // ── Includes ────────────────────────────────────────────────
-// ESP8266WiFi.h      — handles Wi-Fi (Station Mode connection)
-// WebSocketsServer.h — provides WebSocket server functionality
 #include <ESP8266WiFi.h>
+#include <ESP8266WebServer.h>
+#include <EEPROM.h>
+#include <DNSServer.h>
 #include <WebSocketsServer.h>
 
+// ── Constants & Configuration ───────────────────────────────
+const char* AP_SSID     = "ESP8266-Setup";
+const char* AP_PASSWORD = "12345678";
 
-// ── Wi-Fi Credentials ──────────────────────────────────────
-// ⚠️  UPDATE THESE with your home Wi-Fi network details.
-//     This is the only configuration you need to change.
-const char* WIFI_SSID     = "YOUR_WIFI_SSID";
-const char* WIFI_PASSWORD = "YOUR_WIFI_PASSWORD";
+#define LED_PIN          LED_BUILTIN  // GPIO 2 on NodeMCU
+#define RESET_BUTTON_PIN 0            // GPIO 0 on NodeMCU (FLASH/BOOT button)
+#define RESET_HOLD_MS    3000         // 3 seconds hold to factory reset
+#define WIFI_TIMEOUT_MS  20000        // 20 seconds connection timeout
 
-
-// ── Pin Definition ──────────────────────────────────────────
-// The built-in LED on most NodeMCU boards is connected to GPIO 2.
-// The Arduino core defines this as LED_BUILTIN, but we make it
-// explicit here for clarity.
-#define LED_PIN LED_BUILTIN   // GPIO 2 on NodeMCU
-
+// EEPROM Layout
+#define EEPROM_SIZE      128
+#define EEPROM_MAGIC     0xAA
+#define ADDR_MAGIC       0
+#define ADDR_SSID        1            // 32 bytes max
+#define ADDR_PASS        33           // 64 bytes max
 
 // ── Global Variables ────────────────────────────────────────
-// ledState tracks whether the LED is currently ON or OFF.
-// We start with the LED OFF (HIGH because it's active-low).
-bool ledState = false;   // false = OFF, true = ON
+enum DeviceMode { MODE_SETUP, MODE_NORMAL };
+DeviceMode currentMode = MODE_NORMAL;
 
-// Create the WebSocket server on port 81.
-// We use port 81 to avoid conflicts with any HTTP server
-// that might run on port 80 in the future.
+bool ledState = false;       // false = OFF, true = ON
+bool pendingRestart = false; // Flag to restart gracefully in loop()
+
+DNSServer dnsServer;
+ESP8266WebServer httpServer(80);
 WebSocketsServer webSocket = WebSocketsServer(81);
+
+String storedSSID = "";
+String storedPass = "";
+
+// ── Captive Portal HTML ─────────────────────────────────────
+const char PROGMEM PROVISIONING_HTML[] = R"rawliteral(
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>ESP8266 Setup</title>
+  <style>
+    *,*::before,*::after{box-sizing:border-box;margin:0;padding:0}
+    body{font-family:'Segoe UI',system-ui,sans-serif;background:linear-gradient(135deg,#0f0c29,#302b63,#24243e);color:#e0e0e0;display:flex;align-items:center;justify-content:center;min-height:100vh;padding:20px}
+    .card{background:rgba(255,255,255,0.06);backdrop-filter:blur(12px);border:1px solid rgba(255,255,255,0.1);border-radius:24px;padding:40px 36px;width:100%;max-width:380px;box-shadow:0 8px 32px rgba(0,0,0,0.4)}
+    h1{font-size:1.6rem;margin-bottom:8px;background:linear-gradient(90deg,#00d2ff,#7b2ff7);-webkit-background-clip:text;-webkit-text-fill-color:transparent}
+    p{font-size:0.85rem;color:#aaa;margin-bottom:24px}
+    .form-group{margin-bottom:20px;text-align:left}
+    label{display:block;font-size:0.8rem;margin-bottom:8px;color:#ccc;text-transform:uppercase;letter-spacing:1px}
+    select,input{width:100%;padding:12px;border-radius:12px;border:1px solid rgba(255,255,255,0.2);background:rgba(0,0,0,0.2);color:#fff;font-size:1rem;outline:none;transition:border-color 0.3s}
+    select:focus,input:focus{border-color:#00d2ff}
+    option{background:#24243e;color:#fff}
+    .btn{width:100%;padding:14px;border:none;border-radius:12px;background:linear-gradient(135deg,#00b894,#00cec9);color:#fff;font-size:1rem;font-weight:600;cursor:pointer;transition:transform 0.15s,box-shadow 0.25s}
+    .btn:hover{box-shadow:0 6px 20px rgba(0,184,148,0.4)}
+    .btn:active{transform:scale(0.98)}
+    .btn-refresh{background:rgba(255,255,255,0.1);margin-top:12px;padding:10px}
+    .hidden{display:none}
+  </style>
+</head>
+<body>
+  <div class="card" id="mainCard">
+    <h1>Device Setup</h1>
+    <p>Connect your ESP8266 to your home Wi-Fi network.</p>
+    
+    <div id="loading" style="text-align:center;margin-bottom:20px;">Scanning networks...</div>
+    
+    <form id="setupForm" action="/save" method="POST" class="hidden">
+      <div class="form-group">
+        <label>Select Wi-Fi Network</label>
+        <select id="ssid" name="ssid" required>
+          <option value="" disabled selected>Select a network...</option>
+        </select>
+        <button type="button" class="btn btn-refresh" onclick="fetchNetworks()">↻ Refresh List</button>
+      </div>
+      <div class="form-group">
+        <label>Password</label>
+        <input type="password" name="password" placeholder="Leave blank if open">
+      </div>
+      <button type="submit" class="btn">Connect & Save</button>
+    </form>
+  </div>
+
+  <script>
+    function fetchNetworks() {
+      document.getElementById('loading').classList.remove('hidden');
+      document.getElementById('setupForm').classList.add('hidden');
+      fetch('/scan').then(r => r.json()).then(networks => {
+        const select = document.getElementById('ssid');
+        select.innerHTML = '<option value="" disabled selected>Select a network...</option>';
+        networks.forEach(n => {
+          let opt = document.createElement('option');
+          opt.value = n.ssid;
+          opt.textContent = `${n.ssid} (${n.rssi} dBm)`;
+          select.appendChild(opt);
+        });
+        document.getElementById('loading').classList.add('hidden');
+        document.getElementById('setupForm').classList.remove('hidden');
+      }).catch(e => {
+        document.getElementById('loading').textContent = 'Failed to scan networks.';
+      });
+    }
+    window.onload = fetchNetworks;
+  </script>
+</body>
+</html>
+)rawliteral";
 
 
 // ╔══════════════════════════════════════════════════════════╗
-// ║                  FUNCTION DEFINITIONS                    ║
+// ║                  EEPROM STORAGE FUNCTIONS                  ║
 // ╚══════════════════════════════════════════════════════════╝
 
+// ── loadCredentials() ───────────────────────────────────────
+bool loadCredentials() {
+  EEPROM.begin(EEPROM_SIZE);
+  uint8_t magic = EEPROM.read(ADDR_MAGIC);
 
-// ── connectToWiFi() ─────────────────────────────────────────
-// Connects the ESP8266 to an existing Wi-Fi network in
-// Station Mode (STA). This is how the ESP8266 joins your
-// home router — just like your phone or laptop does.
-//
-// The function blocks until a connection is established,
-// printing dots to the Serial Monitor as progress indicators.
-void connectToWiFi() {
-  Serial.println("\n========================================");
-  Serial.println("  Connecting to Wi-Fi...");
-  Serial.println("========================================");
+  if (magic != EEPROM_MAGIC) {
+    Serial.println("[EEPROM] No valid credentials found (Magic marker missing).");
+    return false;
+  }
+
+  char ssidBuf[33];
+  char passBuf[65];
+
+  for (int i = 0; i < 32; i++) ssidBuf[i] = EEPROM.read(ADDR_SSID + i);
+  ssidBuf[32] = '\0';
+
+  for (int i = 0; i < 64; i++) passBuf[i] = EEPROM.read(ADDR_PASS + i);
+  passBuf[64] = '\0';
+
+  storedSSID = String(ssidBuf);
+  storedPass = String(passBuf);
+
+  Serial.println("[EEPROM] Credentials loaded.");
+  return true;
+}
+
+// ── saveCredentials() ───────────────────────────────────────
+void saveCredentials(String ssid, String pass) {
+  EEPROM.begin(EEPROM_SIZE);
+  
+  EEPROM.write(ADDR_MAGIC, EEPROM_MAGIC);
+  
+  for (int i = 0; i < 32; i++) {
+    EEPROM.write(ADDR_SSID + i, (i < ssid.length()) ? ssid[i] : '\0');
+  }
+  
+  for (int i = 0; i < 64; i++) {
+    EEPROM.write(ADDR_PASS + i, (i < pass.length()) ? pass[i] : '\0');
+  }
+  
+  EEPROM.commit();
+  Serial.println("[EEPROM] Credentials saved.");
+}
+
+// ── clearCredentials() ──────────────────────────────────────
+void clearCredentials() {
+  EEPROM.begin(EEPROM_SIZE);
+  EEPROM.write(ADDR_MAGIC, 0x00);
+  EEPROM.commit();
+  Serial.println("[EEPROM] Credentials cleared.");
+}
+
+
+// ╔══════════════════════════════════════════════════════════╗
+// ║                 SETUP MODE (PROVISIONING)                ║
+// ╚══════════════════════════════════════════════════════════╝
+
+void handleProvisioningPage() {
+  httpServer.send_P(200, "text/html", PROVISIONING_HTML);
+}
+
+void scanAvailableNetworks() {
+  int n = WiFi.scanNetworks();
+  String json = "[";
+  for (int i = 0; i < n; i++) {
+    if (i > 0) json += ",";
+    json += "{\"ssid\":\"" + WiFi.SSID(i) + "\",\"rssi\":" + String(WiFi.RSSI(i)) + "}";
+  }
+  json += "]";
+  httpServer.send(200, "application/json", json);
+}
+
+void handleProvisionRequest() {
+  if (!httpServer.hasArg("ssid")) {
+    httpServer.send(400, "text/plain", "Missing SSID");
+    return;
+  }
+
+  String ssid = httpServer.arg("ssid");
+  String pass = httpServer.hasArg("password") ? httpServer.arg("password") : "";
+
+  Serial.println("\n[SETUP] Received credentials.");
   Serial.print("  SSID: ");
-  Serial.println(WIFI_SSID);
-  Serial.println();
+  Serial.println(ssid);
 
-  // WiFi.mode(WIFI_STA) tells the ESP to act as a Station
-  // (client) — it connects TO a router instead of creating
-  // its own network.
-  WiFi.mode(WIFI_STA);
+  // Attempt connection while keeping AP alive so the browser
+  // stays connected and can receive the response.
+  WiFi.mode(WIFI_AP_STA);
+  WiFi.begin(ssid.c_str(), pass.c_str());
 
-  // Begin the connection process using the provided credentials.
-  WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
-
-  // Wait until the connection succeeds.
-  // WiFi.status() returns WL_CONNECTED when connected.
-  Serial.print("  ");
-  while (WiFi.status() != WL_CONNECTED) {
+  unsigned long startAttempt = millis();
+  bool connected = false;
+  
+  Serial.print("[SETUP] Connecting");
+  while (millis() - startAttempt < WIFI_TIMEOUT_MS) {
+    if (WiFi.status() == WL_CONNECTED) {
+      connected = true;
+      break;
+    }
     delay(500);
     Serial.print(".");
   }
-
-  // Connection successful — print the details.
-  Serial.println("\n");
-  Serial.println("  ✓ Connected to WiFi!");
   Serial.println();
-  Serial.print("  SSID:        ");
-  Serial.println(WiFi.SSID());
-  Serial.print("  IP Address:  ");
-  Serial.println(WiFi.localIP());
-  Serial.print("  Signal (RSSI): ");
-  Serial.print(WiFi.RSSI());
-  Serial.println(" dBm");
+
+  if (connected) {
+    Serial.println("[SETUP] Connection successful!");
+    Serial.print("  Assigned IP: ");
+    Serial.println(WiFi.localIP());
+    
+    saveCredentials(ssid, pass);
+
+    // Send success response with the assigned IP directly
+    String html = "<!DOCTYPE html><html><head><meta name=\"viewport\" content=\"width=device-width, initial-scale=1.0\">"
+      "<style>body{background:linear-gradient(135deg,#0f0c29,#302b63,#24243e);color:#fff;font-family:'Segoe UI',system-ui,sans-serif;text-align:center;padding:50px;min-height:100vh;display:flex;align-items:center;justify-content:center;}"
+      ".card{background:rgba(255,255,255,0.06);backdrop-filter:blur(12px);border:1px solid rgba(255,255,255,0.1);border-radius:24px;padding:40px;max-width:380px;width:100%;}"
+      "h2{color:#00b894;margin-bottom:16px;}p{color:#ccc;margin-bottom:12px;}.ip{font-size:1.8rem;font-weight:700;color:#00d2ff;margin:20px 0;letter-spacing:1px;}</style></head>"
+      "<body><div class=\"card\"><h2>Configuration Successful</h2>"
+      "<p>Connected to:</p><p style=\"color:#fff;font-weight:600;\">" + ssid + "</p>"
+      "<p>Assigned IP Address:</p><p class=\"ip\">" + WiFi.localIP().toString() + "</p>"
+      "<p style=\"font-size:0.8rem;color:#888;\">Device will restart in a few seconds.<br>Use the IP above in your client app.</p>"
+      "</div></body></html>";
+    httpServer.send(200, "text/html", html);
+
+    pendingRestart = true;
+  } else {
+    Serial.println("[SETUP] Connection failed.");
+    WiFi.disconnect();
+    WiFi.mode(WIFI_AP);
+
+    // Send failure response
+    String html = "<!DOCTYPE html><html><head><meta name=\"viewport\" content=\"width=device-width, initial-scale=1.0\">"
+      "<style>body{background:linear-gradient(135deg,#0f0c29,#302b63,#24243e);color:#fff;font-family:'Segoe UI',system-ui,sans-serif;text-align:center;padding:50px;min-height:100vh;display:flex;align-items:center;justify-content:center;}"
+      ".card{background:rgba(255,255,255,0.06);backdrop-filter:blur(12px);border:1px solid rgba(255,255,255,0.1);border-radius:24px;padding:40px;max-width:380px;width:100%;}"
+      "h2{color:#e17055;margin-bottom:16px;}a{color:#00d2ff;text-decoration:none;}</style></head>"
+      "<body><div class=\"card\"><h2>Connection Failed</h2>"
+      "<p>Please verify the password and try again.</p>"
+      "<p><a href=\"/\">&#8592; Go Back</a></p>"
+      "</div></body></html>";
+    httpServer.send(200, "text/html", html);
+  }
+}
+
+void handleNotFound() {
+  // Redirect to captive portal
+  httpServer.sendHeader("Location", "http://192.168.4.1/", true);
+  httpServer.send(302, "text/plain", "");
+}
+
+void startProvisioningMode() {
+  currentMode = MODE_SETUP;
+  Serial.println("\n========================================");
+  Serial.println("  Provisioning Mode");
+  Serial.println("========================================");
+  Serial.println("  Starting Access Point...");
+  
+  WiFi.mode(WIFI_AP);
+  WiFi.softAP(AP_SSID, AP_PASSWORD);
+  
+  Serial.print("  SSID: ");
+  Serial.println(AP_SSID);
+  Serial.print("  Portal: http://");
+  Serial.println(WiFi.softAPIP());
+  
+  // Start DNS Server for captive portal (redirect all domains to ESP IP)
+  dnsServer.start(53, "*", WiFi.softAPIP());
+
+  // Start HTTP Server routes
+  httpServer.on("/", HTTP_GET, handleProvisioningPage);
+  httpServer.on("/scan", HTTP_GET, scanAvailableNetworks);
+  httpServer.on("/save", HTTP_POST, handleProvisionRequest);
+  httpServer.onNotFound(handleNotFound);
+  httpServer.begin();
+  
   Serial.println("========================================\n");
 }
 
 
-// ── setLED() ────────────────────────────────────────────────
-// Central function to change the LED state.
-// Updates the physical LED, the state variable, and
-// broadcasts the new state to all WebSocket clients.
-//
-// This ensures that no matter where a state change originates,
-// every connected client always has the correct state.
+// ╔══════════════════════════════════════════════════════════╗
+// ║                 NORMAL MODE (WEBSOCKET)                  ║
+// ╚══════════════════════════════════════════════════════════╝
+
+bool connectToStoredWiFi() {
+  Serial.println("\n========================================");
+  Serial.println("  Connecting to Wi-Fi...");
+  Serial.println("========================================");
+  Serial.print("  SSID: ");
+  Serial.println(storedSSID);
+
+  WiFi.mode(WIFI_STA);
+  WiFi.begin(storedSSID.c_str(), storedPass.c_str());
+
+  unsigned long startAttempt = millis();
+  Serial.print("  ");
+  while (WiFi.status() != WL_CONNECTED && millis() - startAttempt < WIFI_TIMEOUT_MS) {
+    delay(500);
+    Serial.print(".");
+  }
+
+  if (WiFi.status() == WL_CONNECTED) {
+    Serial.println("\n\n  ✓ Connected to WiFi!");
+    Serial.print("  IP Address:  ");
+    Serial.println(WiFi.localIP());
+    Serial.println("========================================\n");
+    return true;
+  } else {
+    Serial.println("\n\n  ✗ Failed to connect.");
+    Serial.println("========================================\n");
+    return false;
+  }
+}
+
+// ── WebSocket Functions (From Iteration 2) ──────────────────
 void setLED(bool newState) {
   ledState = newState;
-
-  // Active-low: LOW = ON, HIGH = OFF
   digitalWrite(LED_PIN, ledState ? LOW : HIGH);
-
-  // Build the broadcast message
   String stateMsg = ledState ? "LED_STATE:ON" : "LED_STATE:OFF";
-
   Serial.print("[LED] State changed → ");
   Serial.println(ledState ? "ON" : "OFF");
-
-  // Broadcast the new state to ALL connected WebSocket clients.
-  // broadcastTXT sends a text message to every client at once.
-  Serial.print("[WS]  Broadcasting: ");
-  Serial.println(stateMsg);
-
   webSocket.broadcastTXT(stateMsg);
 }
 
-
-// ── onWebSocketEvent() ──────────────────────────────────────
-// This callback is triggered whenever a WebSocket event occurs.
-// Events include: new connections, disconnections, and
-// incoming messages.
-//
-// Parameters:
-//   clientNum — the index of the client (0, 1, 2, ...)
-//   type      — the type of event (connected, disconnected, text, etc.)
-//   payload   — the data received (for text messages)
-//   length    — the length of the payload
 void onWebSocketEvent(uint8_t clientNum, WStype_t type, uint8_t* payload, size_t length) {
   switch (type) {
-
-    // ── Client Disconnected ──
     case WStype_DISCONNECTED:
       Serial.printf("[WS] Client #%u disconnected\n", clientNum);
       break;
-
-    // ── New Client Connected ──
-    case WStype_CONNECTED:
-      {
-        // Get the IP address of the newly connected client.
+    case WStype_CONNECTED: {
         IPAddress clientIP = webSocket.remoteIP(clientNum);
         Serial.printf("[WS] Client #%u connected from %s\n", clientNum, clientIP.toString().c_str());
-
-        // Immediately send the current LED state to the new client
-        // so their UI shows the correct state right away.
         String currentState = ledState ? "LED_STATE:ON" : "LED_STATE:OFF";
         webSocket.sendTXT(clientNum, currentState);
-        Serial.printf("[WS] Sent current state to client #%u: %s\n", clientNum, currentState.c_str());
-      }
-      break;
-
-    // ── Text Message Received ──
-    case WStype_TEXT:
-      {
-        // Convert the payload to a String for easy comparison.
+      } break;
+    case WStype_TEXT: {
         String message = String((char*)payload);
-        Serial.printf("[WS] Received from client #%u: %s\n", clientNum, message.c_str());
-
-        // Process the command
-        if (message == "LED_ON") {
-          setLED(true);
-        }
-        else if (message == "LED_OFF") {
-          setLED(false);
-        }
-        else {
-          Serial.printf("[WS] Unknown command: %s\n", message.c_str());
-        }
-      }
-      break;
-
-    // ── Other Events (binary, ping, pong, error) ──
+        Serial.printf("[WS] Received: %s\n", message.c_str());
+        if (message == "LED_ON") setLED(true);
+        else if (message == "LED_OFF") setLED(false);
+      } break;
     default:
       break;
   }
 }
 
-
-// ── setupWebSocket() ────────────────────────────────────────
-// Initializes the WebSocket server and registers the event
-// callback function.
-void setupWebSocket() {
+void startWebSocketServer() {
   webSocket.begin();
   webSocket.onEvent(onWebSocketEvent);
-
   Serial.println("[WS] WebSocket server started on port 81");
-  Serial.println("[WS] Clients should connect to:");
-  Serial.print("[WS]   ws://");
-  Serial.print(WiFi.localIP());
-  Serial.println(":81");
-  Serial.println();
+}
+
+// ── HTTP Factory Reset ──────────────────────────────────────
+void handleFactoryReset() {
+  Serial.println("\n[HTTP] Factory Reset Requested");
+  
+  // Need to send CORS headers so the client's fetch() doesn't fail
+  httpServer.sendHeader("Access-Control-Allow-Origin", "*");
+  httpServer.send(200, "application/json", "{\"status\":\"success\"}");
+  
+  clearCredentials();
+  pendingRestart = true;
+}
+
+// Add CORS handler for preflight requests
+void handleOptions() {
+  httpServer.sendHeader("Access-Control-Allow-Origin", "*");
+  httpServer.sendHeader("Access-Control-Allow-Methods", "POST, OPTIONS");
+  httpServer.sendHeader("Access-Control-Allow-Headers", "*");
+  httpServer.send(204);
+}
+
+void startHTTPServer() {
+  httpServer.on("/factory-reset", HTTP_POST, handleFactoryReset);
+  httpServer.on("/factory-reset", HTTP_OPTIONS, handleOptions);
+  httpServer.begin();
+  Serial.println("[HTTP] Web server started on port 80");
 }
 
 
 // ╔══════════════════════════════════════════════════════════╗
-// ║                    ARDUINO LIFECYCLE                      ║
+// ║                      LIFECYCLE                           ║
 // ╚══════════════════════════════════════════════════════════╝
 
+void checkFactoryReset() {
+  // ── Method 1: Hardware RESET button ──
+  // ESP.getResetReason() returns "External System" when the
+  // RESET pin is pulled LOW (i.e. the physical RESET button).
+  // This is distinct from "Power on" (cold boot) and
+  // "Software/System restart" (ESP.restart()).
+  String resetReason = ESP.getResetReason();
+  Serial.print("[BOOT] Reset reason: ");
+  Serial.println(resetReason);
 
-// ── setup() ─────────────────────────────────────────────────
-// Runs once when the board powers on or resets.
-// We initialize Serial, configure the LED, connect to Wi-Fi,
-// and start the WebSocket server.
+  if (resetReason == "External System") {
+    Serial.println("[BOOT] Hardware RESET detected. Clearing EEPROM...");
+    clearCredentials();
+    // No restart needed — setup() will see empty EEPROM
+    // and enter provisioning mode naturally.
+    return;
+  }
+
+  // ── Method 2: BOOT/FLASH button held during power-on ──
+  // If GPIO0 is held LOW for 3 seconds, clear EEPROM and restart.
+  pinMode(RESET_BUTTON_PIN, INPUT_PULLUP);
+  
+  if (digitalRead(RESET_BUTTON_PIN) == LOW) {
+    Serial.println("\n[BOOT] BOOT button pressed. Waiting 3 seconds for Factory Reset...");
+    unsigned long startHold = millis();
+    bool resetTriggered = false;
+    
+    while (digitalRead(RESET_BUTTON_PIN) == LOW) {
+      // Blink LED quickly
+      digitalWrite(LED_PIN, (millis() / 100) % 2 == 0 ? LOW : HIGH);
+      
+      if (millis() - startHold >= RESET_HOLD_MS) {
+        resetTriggered = true;
+        break;
+      }
+      yield();
+    }
+    
+    if (resetTriggered) {
+      Serial.println("[BOOT] Factory Reset Confirmed. Clearing EEPROM...");
+      digitalWrite(LED_PIN, LOW); // Solid ON
+      clearCredentials();
+      delay(1000);
+      ESP.restart();
+    } else {
+      Serial.println("[BOOT] Factory Reset Aborted.");
+      digitalWrite(LED_PIN, HIGH); // OFF
+    }
+  }
+}
+
 void setup() {
-  // Start serial communication at 115200 baud for debug output.
-  // Make sure your Serial Monitor is set to the same baud rate.
   Serial.begin(115200);
-  delay(100);  // Brief pause to let Serial stabilize
+  delay(100);
 
   Serial.println("\n\n");
   Serial.println("╔══════════════════════════════════════╗");
-  Serial.println("║   ESP8266 LED Controller - v2.0      ║");
-  Serial.println("║   WebSocket + Station Mode           ║");
+  Serial.println("║   ESP8266 LED Controller - v3.0      ║");
+  Serial.println("║   Provisioning + WebSocket           ║");
   Serial.println("╚══════════════════════════════════════╝");
 
-  // Configure the LED pin as an output so we can control it.
   pinMode(LED_PIN, OUTPUT);
+  digitalWrite(LED_PIN, HIGH); // OFF
 
-  // Start with LED OFF.
-  // Remember: active-low means HIGH = OFF.
-  digitalWrite(LED_PIN, HIGH);
+  // 1. Check for hardware factory reset button
+  checkFactoryReset();
 
-  // Connect to the home Wi-Fi network
-  connectToWiFi();
+  // 2. Try to load credentials
+  if (loadCredentials()) {
+    // 3. Attempt connection
+    if (connectToStoredWiFi()) {
+      currentMode = MODE_NORMAL;
+      startWebSocketServer();
+      startHTTPServer();
+      Serial.println("[READY] System in NORMAL MODE.\n");
+      return; // Success!
+    }
+  }
 
-  // Start the WebSocket server
-  setupWebSocket();
-
-  Serial.println("[READY] System initialized. Waiting for WebSocket connections...\n");
+  // 4. Fallback to setup mode
+  startProvisioningMode();
 }
 
-
-// ── loop() ──────────────────────────────────────────────────
-// Runs continuously after setup(). We call webSocket.loop()
-// on every iteration to process WebSocket events (new
-// connections, incoming messages, disconnections, etc.).
-//
-// Unlike the HTTP approach in Iteration 1, there is no
-// polling here. The WebSocket connection is persistent —
-// messages flow in both directions instantly.
 void loop() {
-  webSocket.loop();
+  if (pendingRestart) {
+    // Wait long enough for the HTTP response to be fully sent
+    // to the browser before rebooting the chip.
+    delay(2000);
+    ESP.restart();
+  }
+
+  if (currentMode == MODE_SETUP) {
+    dnsServer.processNextRequest();
+    httpServer.handleClient();
+  } else {
+    webSocket.loop();
+    httpServer.handleClient();
+  }
 }

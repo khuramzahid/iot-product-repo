@@ -1,291 +1,450 @@
 # Prompt for Antigravity IDE
 
-You are updating the existing ESP8266 LED Controller project. **Refactor the project architecture** while keeping the code clean, modular, and suitable for teaching beginners in an IoT course.
+You are implementing **Iteration 3** of an ESP8266-based IoT project. **Do not rewrite the project from scratch.** Instead, build upon the existing Iteration 2 implementation, preserving all existing functionality unless explicitly stated otherwise.
 
-Do **not** create a new project from scratch. Instead, modify the existing implementation according to the following requirements.
+The existing project already includes:
+
+* ESP8266 connected to a home Wi-Fi network
+* External HTML client
+* WebSocket-based real-time communication
+* LED control
+* Multiple client support
+* Automatic WebSocket reconnection
+
+This iteration focuses exclusively on improving the Wi-Fi provisioning and device management experience.
 
 ---
 
 # Objective
 
-Replace the previous architecture:
+The goal of this iteration is to eliminate hard-coded Wi-Fi credentials by introducing a **first-boot provisioning flow using a captive portal**, while storing Wi-Fi credentials persistently in EEPROM.
 
-```
-Browser
-    ↓
-ESP8266 Access Point
-    ↓
-ESP8266 HTTP Server
-```
-
-with:
-
-```
-HTML Client (running on computer)
-            │
-            │ WebSocket
-            │
-Home WiFi Router
-            │
-            │
-ESP8266 Station Mode
-```
-
-The ESP8266 and the computer running the HTML file will both connect to the same home WiFi network.
+The existing WebSocket-based LED control architecture must remain fully functional and unchanged.
 
 ---
 
-# Requirements
+# Architecture
 
-## 1. Remove Access Point Mode
+The firmware should operate in two modes.
 
-Remove the ESP8266 SoftAP implementation.
+```text
+Power On
+    │
+    ▼
+Read EEPROM
+    │
+    ├── Credentials exist
+    │       │
+    │       ▼
+    │  Connect to Home WiFi (20s timeout)
+    │       │
+    │       ├── Success → NORMAL MODE
+    │       │               • HTTP Server
+    │       │               • WebSocket Server
+    │       │               • LED Control
+    │       │
+    │       └── Failure → SETUP MODE
+    │
+    └── No credentials
+            │
+            ▼
+       SETUP MODE
+            │
+            • SoftAP
+            • Captive Portal
+            • Wi-Fi Scan
+            • Credential Form
+```
 
-Do not create a WiFi Access Point anymore.
+---
 
-Instead, connect the ESP8266 to an existing WiFi network.
+# Objectives for this Iteration
+
+This iteration should:
+
+* Remove the hard-coded `WIFI_SSID` and `WIFI_PASSWORD` constants.
+* Store Wi-Fi credentials persistently in EEPROM.
+* Automatically connect using stored credentials on boot.
+* Enter provisioning mode when credentials are unavailable.
+* Enter provisioning mode if connection fails within a configurable timeout.
+* Implement a captive portal for first-time setup.
+* Scan nearby Wi-Fi networks and display them in a dropdown list.
+* Use `DNSServer` so phones and laptops automatically detect the captive portal.
+* Add factory reset functionality.
+* Update the desktop HTML client with a Factory Reset button.
+* Preserve all existing LED control and WebSocket functionality.
+
+---
+
+# EEPROM Storage
+
+Implement persistent storage for:
+
+* Wi-Fi SSID
+* Wi-Fi Password
+
+Store these inside EEPROM using a dedicated data structure.
+
+The structure should include:
+
+* Magic marker
+* SSID
+* Password
+
+The magic marker should distinguish valid credentials from uninitialized EEPROM.
+
+Encapsulate EEPROM operations into dedicated functions.
+
+Suggested functions:
+
+* loadCredentials()
+* saveCredentials()
+* clearCredentials()
+
+EEPROM logic should not be scattered throughout the project.
+
+---
+
+# Boot Behaviour
+
+When the ESP8266 powers on:
+
+### Case 1
+
+If valid credentials exist:
+
+* Read credentials from EEPROM.
+* Attempt connection to Wi-Fi.
+* Use a configurable timeout (approximately 20 seconds).
+* Display connection progress on the Serial Monitor.
+
+If successful:
+
+* Print SSID.
+* Print assigned IP address.
+* Start HTTP Server.
+* Start WebSocket Server.
+
+If connection fails:
+
+* Enter Setup Mode automatically.
+
+---
+
+### Case 2
+
+If credentials do not exist:
+
+Skip station mode completely.
+
+Immediately enter Setup Mode.
+
+---
+
+# Setup Mode
+
+The ESP8266 should create a Wi-Fi Access Point.
 
 Example:
 
-```cpp
-const char* WIFI_SSID = "...";
-const char* WIFI_PASSWORD = "...";
+```
+SSID:
+ESP8266-Setup
+
+Password:
+12345678
 ```
 
-These credentials should be easy to modify.
+The AP should host a captive portal.
+
+Print to Serial:
+
+```
+Provisioning Mode
+
+Connect to:
+
+ESP8266-Setup
+
+Portal:
+
+http://192.168.4.1
+```
 
 ---
 
-## 2. Connect to Home WiFi
+# Captive Portal
 
-In setup():
+Create a clean provisioning page.
 
-* Connect to the configured WiFi.
-* Wait until connected.
-* Print progress to Serial Monitor.
+The page should contain:
 
-After connection, print:
+* Project title
+* Brief instructions
+* Dropdown containing nearby Wi-Fi networks
+* Refresh button
+* Password field
+* Save button
 
-```
-Connected to WiFi
-SSID: MyHomeWiFi
-IP Address: 192.168.x.x
-```
-
-This IP address will later be copied into the HTML client.
+The UI should be responsive and modern.
 
 ---
 
-## 3. Remove Embedded HTML
+# Wi-Fi Scan
 
-Delete the large HTML page stored in PROGMEM.
+When the provisioning page loads:
 
-The ESP8266 should no longer serve any HTML.
+Scan nearby Wi-Fi networks.
 
-It should only expose the APIs necessary for device communication.
+Populate the dropdown with:
+
+* SSID
+* Signal strength (RSSI)
+
+Expose a dedicated endpoint such as:
+
+```
+GET /scan
+```
+
+Return JSON.
+
+The provisioning page should populate the dropdown using JavaScript.
 
 ---
 
-## 4. Create a Separate HTML Client
+# Saving Credentials
 
-Create a new file:
+When the user presses Save:
+
+The firmware should:
+
+* Receive credentials through HTTP POST.
+* Validate input.
+* Attempt Wi-Fi connection without immediately saving to EEPROM.
+
+If connection succeeds:
+
+* Save credentials.
+* Commit EEPROM.
+* Return a success page.
+
+The success page should display:
 
 ```
-client/index.html
+Configuration Successful
+
+Connected to:
+
+<Home WiFi>
+
+Assigned IP:
+
+192.168.x.x
 ```
 
-The HTML should run locally inside a browser.
+The assigned IP must be clearly visible because it will later be entered into the desktop HTML client.
 
-The ESP IP should be stored as a JavaScript constant.
-
-Example:
-
-```javascript
-const ESP_IP = "192.168.1.10";
-```
-
-It is acceptable that the IP is hardcoded because this is an educational prototype.
-
-Do not implement automatic device discovery.
+Restart the ESP8266 after a short delay.
 
 ---
 
-## 5. Replace HTTP Polling with WebSockets
+If the connection fails:
 
-The browser and ESP8266 should communicate using WebSockets.
+Display an error page explaining that the connection failed.
 
-The browser should connect to:
+Remain in Setup Mode.
 
-```
-ws://<ESP_IP>:81
-```
+Do not erase EEPROM.
 
-(or whichever port is appropriate).
-
-Use a commonly used WebSocket library for ESP8266.
+Allow the user to retry.
 
 ---
 
-## 6. LED Control
+# DNS Captive Portal
 
-The browser should have:
+Implement DNS redirection using `DNSServer`.
 
-* Turn ON button
-* Turn OFF button
-
-When clicked, send WebSocket messages:
+Unknown DNS requests should resolve to:
 
 ```
-LED_ON
+192.168.4.1
 ```
 
-and
-
-```
-LED_OFF
-```
-
-The ESP8266 should interpret these commands and control the onboard LED.
-
-Remember:
-
-NodeMCU onboard LED is active LOW.
+This should allow phones and laptops to automatically launch the captive portal.
 
 ---
 
-## 7. Real-Time State Synchronization
+# External HTML Client
 
-Whenever the LED state changes, the ESP8266 should immediately broadcast the new state to all connected WebSocket clients.
+Update the existing desktop HTML client.
 
-Example messages:
+Preserve:
 
-```
-LED_STATE:ON
-```
-
-```
-LED_STATE:OFF
-```
-
-The browser should immediately update:
-
-```
-LED Status: ON
-```
-
-or
-
-```
-LED Status: OFF
-```
-
-without refreshing the page.
-
-No polling should exist anywhere in the project.
-
----
-
-## 8. Multiple Clients
-
-Design the implementation so multiple browser windows can connect simultaneously.
-
-If one client changes the LED state, every connected client should immediately reflect the new state.
-
----
-
-## 9. HTML UI
-
-The HTML should remain clean and modern.
-
-Include:
-
-* Title
-
-```
-ESP8266 LED Controller
-```
-
-* Current LED state
-
+* WebSocket communication
+* LED controls
 * Connection status
+* Auto reconnect
+
+Add:
+
+```
+Factory Reset
+```
+
+button.
+
+Use a visually distinct style to indicate a destructive action.
+
+---
+
+# Factory Reset
+
+Implement a Factory Reset API.
+
+Example:
+
+```
+POST /factory-reset
+```
+
+When called:
+
+* Close WebSocket connections gracefully.
+* Clear EEPROM credentials.
+* Commit EEPROM.
+* Return HTTP success.
+* Restart the ESP8266.
+
+After restart:
+
+The device should enter Setup Mode.
+
+---
+
+# Hardware Reset Behaviour
+
+Provide a practical mechanism for clearing stored credentials using the hardware.
+
+Because the ESP8266 RESET button cannot reliably be distinguished from every other reset source, implement a robust solution.
+
+Examples include:
+
+* Holding the BOOT/FLASH button during startup.
+* Using reset reason detection where appropriate.
+
+Document the chosen approach.
+
+Avoid assuming that the RESET button alone can always be uniquely detected.
+
+---
+
+# Serial Output
+
+Provide detailed debugging output.
 
 Examples:
 
 ```
-Connected
-Disconnected
-Reconnecting...
-```
+Loading credentials...
 
-* Turn ON button
+Credentials found.
 
-* Turn OFF button
-
-Use plain HTML, CSS and JavaScript only.
-
-No frameworks.
-
-No build tools.
-
-Everything should be contained inside a single HTML file.
-
----
-
-## 10. Automatic Reconnection
-
-If the WebSocket connection is lost:
-
-* Display "Disconnected"
-* Automatically reconnect every few seconds
-* Restore normal operation after reconnection
-
----
-
-## 11. Project Structure
-
-Refactor the project into a clean structure.
-
-ESP8266 firmware:
-
-* WiFi connection
-* WebSocket server
-* LED control
-* WebSocket event handlers
-
-Browser:
-
-* HTML
-* CSS
-* JavaScript
-* WebSocket client
-* UI updates
-
-Keep responsibilities separated.
-
----
-
-## 12. Serial Debugging
-
-Print useful messages:
-
-```
 Connecting to WiFi...
 
-Connected!
+Connected.
 
-IP Address:
+SSID:
+HomeWiFi
+
+IP:
 192.168.1.55
-
-WebSocket Client Connected
-
-Received:
-LED_ON
-
-Broadcasting:
-LED_STATE:ON
 ```
 
-These logs are intended for teaching and debugging.
+Provisioning:
+
+```
+No credentials found.
+
+Entering Setup Mode...
+
+Access Point:
+ESP8266-Setup
+
+Portal:
+http://192.168.4.1
+```
+
+Saving:
+
+```
+Received credentials.
+
+Connecting...
+
+Connection successful.
+
+Saving credentials.
+
+Restarting...
+```
+
+Factory Reset:
+
+```
+Factory Reset Requested.
+
+Clearing EEPROM...
+
+Restarting...
+```
+
+---
+
+# Code Organization
+
+Refactor the firmware into well-defined functions.
+
+Suggested functions:
+
+* loadCredentials()
+* saveCredentials()
+* clearCredentials()
+* connectToStoredWiFi()
+* startProvisioningMode()
+* scanAvailableNetworks()
+* handleProvisioningPage()
+* handleProvisionRequest()
+* handleFactoryReset()
+* startHTTPServer()
+* startWebSocketServer()
+
+Each function should have a single responsibility.
+
+---
+
+# Code Quality
+
+The project is intended for an educational IoT course.
+
+The implementation should prioritize:
+
+* readability
+* maintainability
+* modularity
+* beginner-friendly code
+* extensive comments
+* descriptive function names
+
+Avoid unnecessary optimization or abstraction.
+
+---
+
+# Required Libraries
+
+Prefer libraries included with the ESP8266 board package whenever possible.
+
+If additional libraries are required (for example, `WebSockets` by Markus Sattler), list them clearly and explain why they are needed.
 
 ---
 
@@ -293,10 +452,15 @@ These logs are intended for teaching and debugging.
 
 Provide:
 
-1. Updated ESP8266 Arduino sketch.
-2. New `client/index.html` file.
-3. List of required Arduino libraries (including the WebSocket library).
-4. Explanation of the WebSocket message flow.
-5. Instructions for changing the WiFi credentials.
-6. Instructions for updating the hardcoded ESP IP in the HTML file.
-7. Instructions for testing with one or more browser windows connected to the same WiFi network.
+1. Updated ESP8266 firmware.
+2. Updated external `client/index.html`.
+3. EEPROM credential storage implementation.
+4. Captive portal implementation.
+5. Wi-Fi scanning implementation.
+6. DNS captive portal implementation.
+7. Factory reset implementation.
+8. Explanation of the complete provisioning workflow.
+9. Updated testing instructions.
+10. List of all required Arduino libraries.
+
+Do **not** remove or alter the existing WebSocket-based LED control functionality.

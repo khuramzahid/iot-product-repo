@@ -1,5 +1,33 @@
 <!DOCTYPE html>
 <html lang="en">
+<!--
+  ============================================================
+   ESP8266 LED Controller — Iteration 3
+   External WebSocket Client
+  ============================================================
+
+   This file runs in your browser (on your computer/phone).
+   It connects to the ESP8266 via WebSocket over your home Wi-Fi
+   and provides real-time LED control with a Factory Reset option.
+
+   How to use:
+     1. First, provision your ESP8266 using the captive portal
+        (connect to "ESP8266-Setup" AP and follow the instructions)
+     2. Note the IP address shown on the success page
+     3. Update the ESP_IP variable below (in the <script> section)
+        with the IP address of your ESP8266
+     4. Open this file in one or more browser windows
+     5. Click ON/OFF to control the LED in real time
+     6. Click "Factory Reset" to erase Wi-Fi credentials
+        and return the ESP to provisioning mode
+
+   What changed from Iteration 2:
+     • Added "Factory Reset Device" button
+     • Added factoryReset() function (HTTP POST to /factory-reset)
+     • Updated footer to Iteration 3
+
+  ============================================================
+-->
 
 <head>
   <meta charset="UTF-8">
@@ -222,6 +250,16 @@
       box-shadow: 0 6px 25px rgba(214, 48, 49, 0.6);
     }
 
+    .btn-reset {
+      background: linear-gradient(135deg, #b33939, #ff5252);
+      box-shadow: 0 4px 15px rgba(255, 82, 82, 0.4);
+      width: 100%;
+    }
+
+    .btn-reset:hover:not(:disabled) {
+      box-shadow: 0 6px 25px rgba(255, 82, 82, 0.6);
+    }
+
     /* ── Footer ────────────────────────────────────── */
     .footer {
       margin-top: 28px;
@@ -275,7 +313,13 @@
       </button>
     </div>
 
-    <p class="footer">WebSocket Client — Iteration 2</p>
+    <div style="height: 1px; background: rgba(255,255,255,0.1); margin: 24px 0;"></div>
+
+    <button class="btn btn-reset" id="btnReset" onclick="factoryReset()">
+      ⚠️ Factory Reset Device
+    </button>
+
+    <p class="footer">WebSocket Client — Iteration 3</p>
   </div>
 
   <script>
@@ -285,7 +329,7 @@
 
     // ⚠️  UPDATE THIS with the IP address shown in the
     //     ESP8266 Serial Monitor after it connects to Wi-Fi.
-    const ESP_IP = "10.36.211.33";
+    const ESP_IP = "192.168.18.243";
 
     // WebSocket connection URL
     const WS_URL = `ws://${ESP_IP}:81`;
@@ -449,6 +493,29 @@
           connectionTextEl.textContent = 'Reconnecting...';
           break;
       }
+    }
+
+
+    // ── factoryReset() ─────────────────────────────
+    // Sends a POST request to the ESP8266 to clear EEPROM and restart
+    function factoryReset() {
+      if (!confirm("Are you sure? This will erase WiFi credentials and restart the device.")) {
+        return;
+      }
+      console.log('[HTTP] Requesting factory reset...');
+      fetch(`http://${ESP_IP}/factory-reset`, { method: 'POST' })
+        .then(res => {
+          if (res.ok) {
+            alert("Device is restarting...\n\nReconnect to the 'ESP8266-Setup' AP, then open http://192.168.4.1 to configure WiFi again.");
+            if (socket) socket.close();
+          } else {
+            alert("Failed to factory reset device.");
+          }
+        })
+        .catch(err => {
+          console.error('Error during reset:', err);
+          alert("Error: Could not reach the device.");
+        });
     }
 
 
