@@ -6,55 +6,57 @@ This project implements a Wi-Fi-connected LED controller using the ESP8266 (Node
 
 ---
 
-## MQTT Fallback Architecture
+## Microservice Backend Architecture
 
-### What is MQTT?
+### What is the new Architecture?
 
-MQTT (Message Queuing Telemetry Transport) is a lightweight messaging protocol designed for IoT devices. It uses a **Publish/Subscribe** architecture:
-- Devices don't connect to each other directly.
-- Instead, they connect to a central server called a **Broker** (e.g., HiveMQ).
-- Devices **publish** messages to specific **topics**.
-- Devices **subscribe** to topics to receive messages published by others.
+In previous iterations, the HTML client communicated directly with the ESP8266 via WebSockets, and used MQTT as a fallback.
+This iteration introduces a **Microservice Backend Architecture**, which acts as a bridge between the frontend HTML client and the ESP8266 device.
 
-### Why MQTT Complements WebSockets
+The HTML client no longer communicates directly with the MQTT broker or the device. Instead, it uses HTTP REST APIs to communicate with the **Device Management Service**, which then publishes commands to the MQTT broker (HiveMQ). 
+The ESP8266 subscribes to the MQTT broker to receive these commands.
 
-In this project, WebSockets remain the **preferred** communication method when available. WebSockets provide a direct, low-latency connection between the HTML client and the ESP8266 on the local network.
+Additionally, a **Firmware Service** has been introduced to manage device provisioning and OTA updates. The ESP8266 calls this service on boot to securely fetch its MQTT credentials, removing the need to hardcode them.
 
-However, MQTT is introduced as a robust **fallback**:
-- If the WebSocket connection drops (e.g., network interference, or the client is not on the same local network but the device has internet access), the HTML client automatically falls back to publishing commands via MQTT.
-- Both the ESP8266 and the HTML client connect to the same external HiveMQ broker.
-- The ESP8266 processes commands received from both WebSockets and MQTT using the same internal logic, ensuring seamless operation regardless of the transport layer used.
+### Advantages of Microservices
+- **Security:** Browsers no longer need to know the MQTT broker credentials.
+- **Scalability:** The backend can manage thousands of devices efficiently.
+- **Flexibility:** Prepares the foundation for future React Native apps or other integrations to control devices via standard REST APIs.
+- **Centralized Updates:** The Firmware Service can centrally distribute firmware binaries to all devices.
 
 ### Architecture Diagram
 
-```
-                HiveMQ Broker
-                /           \
-               /             \
-         HTML Client      ESP8266
-              │               │
-         MQTT Publish     MQTT Subscribe
-         MQTT Subscribe   MQTT Publish
-              │               │
-              └─────── MQTT ───────┘
-
-HTML Client
-      │
-      │ WebSocket (Preferred)
-      ▼
-ESP8266
+```text
+                     HTML Client
+                          │
+                     HTTP REST
+                          │
+                          ▼
+             Device Management Service
+                          │
+                   MQTT Publish
+                          │
+                          ▼
+                    HiveMQ Broker
+                          ▲
+                          │
+                 MQTT Subscribe
+                          │
+                     ESP8266 Device
+                          │
+                    HTTP GET
+                          │
+                          ▼
+                 Firmware Service
 ```
 
 ### Topic Hierarchy
 
-To ensure multiple ESP8266 devices can coexist on the same MQTT broker without interfering with one another, each device uses a **unique topic hierarchy**. 
+The device derives its unique ID from its Wi-Fi MAC address (e.g., `esp8266_AABBCCDDEEFF`), though for testing we use a hardcoded device ID.
 
-The device derives its unique ID from its Wi-Fi MAC address (e.g., `esp8266_AABBCCDDEEFF`).
-
-- **Command Topic:** `iot/<device-id>/command` (ESP8266 subscribes, HTML Client publishes)
-- **State Topic:** `iot/<device-id>/state` (ESP8266 publishes, HTML Client subscribes)
-
-The HTML client learns this topic hierarchy dynamically by fetching it from the ESP8266's `/device-info` HTTP endpoint upon initial connection.
+- **Command Topic:** `iot/<device-id>/command` (ESP8266 subscribes, Backend publishes)
+- **State Topic:** `iot/<device-id>/state` (ESP8266 publishes, Backend subscribes)
+- **Update Topic:** `iot/<device-id>/update` (ESP8266 subscribes, Backend publishes)
 
 ---
 
@@ -140,95 +142,48 @@ For the initial flash (before OTA is available):
 
 ### Step-by-Step
 
-1. **Build the firmware** using `./build.sh` or Arduino IDE (see above)
-2. **Open** `client/index.html` in your web browser
-3. **Scroll down** to the "Firmware Update" section
-4. The **Current Version** displays the firmware version running on the device
-5. **Click "Choose Firmware"** and select the `.bin` file from the `build/` directory
-6. **Click "Upload Firmware"**
-7. **Watch the progress bar** — it shows upload percentage in real time
-8. After upload completes, the device **reboots automatically**
-9. The HTML client **reconnects** and displays the updated firmware version
+1. **Build the firmware** using `./build.sh` or Arduino IDE.
+2. **Move** the compiled `.bin` file to `firmware-service/firmware/latest.bin`.
+3. **Open** `client/index.html` in your web browser.
+4. **Click "Trigger OTA Update"**
+5. The Device Management Service will publish an OTA command via MQTT to the device.
+6. The ESP8266 will download the new firmware from the Firmware Service and reboot automatically.
 
 ### What Happens During OTA
 
 ```
-Browser                          ESP8266
-   │                                │
-   │  POST /update (firmware.bin)   │
-   │──────────────────────────────► │
-   │                                │  Close WebSocket connections
-   │                                │  Block LED commands
-   │  Upload progress events        │
-   │ ◄─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─│  Write chunks to flash
-   │                                │
-   │  200 OK (success JSON)         │
-   │ ◄──────────────────────────────│
-   │                                │  Reboot
-   │                                │
-   │  WebSocket reconnect           │
-   │──────────────────────────────► │
-   │                                │  Running new firmware
-   │  GET /device-info              │
-   │──────────────────────────────► │
-   │  {"firmwareVersion":"1.0.1"}   │
-   │ ◄──────────────────────────────│
+Browser               Device Management Service           ESP8266                  Firmware Service
+   │                              │                          │                            │
+   │  POST /devices/.../ota       │                          │                            │
+   │─────────────────────────────►│                          │                            │
+   │                              │  MQTT Publish            │                            │
+   │                              │─────────────────────────►│                            │
+   │  200 OK                      │                          │                            │
+   │◄─────────────────────────────│                          │  GET /firmware/latest.bin  │
+   │                              │                          │───────────────────────────►│
+   │                              │                          │  Download & Flash          │
+   │                              │                          │◄───────────────────────────│
+   │                              │                          │  Reboot                    │
 ```
-
-### Why the Device Reboots
-
-After writing new firmware to flash memory, the ESP8266 must reboot so the bootloader loads the new firmware image. This is automatic — you don't need to do anything.
-
-### Why WebSocket Connections Close During OTA
-
-Writing to flash memory is a critical operation that requires:
-- **Maximum available RAM** — WebSocket connections consume memory
-- **No interference** — LED control commands could cause timing issues
-- **Data integrity** — the flash write must complete without interruption
-
-The HTML client handles this gracefully — it shows "Device Restarting..." and reconnects automatically.
 
 ---
 
-## API Endpoints
+## API Endpoints (Device Management Service)
 
-### GET /device-info
+### GET /devices/:deviceId/state
+Returns the current known state of the device.
 
-Returns device information including firmware version.
+### POST /devices/:deviceId/led/on
+Turns the LED on by publishing `LED_ON` to the device's command topic.
 
-**Response:**
-```json
-{
-  "deviceName": "ESP8266 LED Controller",
-  "firmwareVersion": "1.0.0",
-  "hostname": "iot-led.local",
-  "deviceId": "esp8266_5CXXXXXX"
-}
-```
+### POST /devices/:deviceId/led/off
+Turns the LED off by publishing `LED_OFF`.
 
-### POST /update
+### POST /devices/:deviceId/ota
+Triggers an OTA update.
 
-Accepts a firmware `.bin` file as multipart/form-data upload.
-
-**Success Response (200):**
-```json
-{
-  "status": "success",
-  "message": "Firmware updated successfully"
-}
-```
-
-**Error Response (500):**
-```json
-{
-  "status": "error",
-  "message": "Error description"
-}
-```
-
-### POST /factory-reset
-
-Clears stored Wi-Fi credentials and restarts the device in Setup Mode.
+### POST /devices/:deviceId/factory-reset
+Triggers a factory reset on the device.
 
 ---
 

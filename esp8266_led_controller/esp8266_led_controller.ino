@@ -124,8 +124,10 @@
 #include <EEPROM.h>
 #include <DNSServer.h>
 #include <WebSocketsServer.h>
-#include <Updater.h>            // OTA firmware update via flash write
 #include <PubSubClient.h>       // MQTT client
+#include <ESP8266HTTPClient.h>
+#include <ArduinoJson.h>
+#include <ESP8266httpUpdate.h>
 
 
 // ── Constants & Configuration ───────────────────────────────
@@ -133,10 +135,8 @@ const char* FIRMWARE_VERSION = "1.0.0";   // Bump this on each release
 const char* AP_SSID      = "ESP8266-Setup";
 const char* AP_PASSWORD  = "12345678";
 const char* MDNS_HOSTNAME = "iot-led";    // Advertised as iot-led.local
-const char* MQTT_HOST    = "6f47e0c2d52b468b8260eab7dae9544a.s1.eu.hivemq.cloud";
-const uint16_t MQTT_PORT = 8883;
-const char* MQTT_USER    = "HIVEMQ_TEST_USER"; // Replace with your HiveMQ Username
-const char* MQTT_PASSWORD = "12345678"; // Replace with your HiveMQ Password
+const char* BACKEND_SERVER_IP = "192.168.1.100"; // IMPORTANT: Change this to your backend machine's IP
+const uint16_t BACKEND_SERVER_PORT = 8080;
 
 #define LED_PIN          LED_BUILTIN  // GPIO 2 on NodeMCU
 #define RESET_BUTTON_PIN 0            // GPIO 0 on NodeMCU (FLASH/BOOT button)
@@ -165,10 +165,19 @@ WebSocketsServer webSocket = WebSocketsServer(81);
 #include <WiFiClientSecure.h>
 
 WiFiClientSecure wifiClient;
+WiFiClient wifiClientHttp;
 PubSubClient mqttClient(wifiClient);
 String deviceId="1234567890123456";
 String mqttCommandTopic="iot/1234567890123456/command";
 String mqttStateTopic="iot/1234567890123456/state";
+String mqttUpdateTopic="iot/1234567890123456/update";
+
+String mqttHost = "";
+uint16_t mqttPort = 0;
+String mqttUser = "";
+String mqttPassword = "";
+String firmwareDownloadUrl = "";
+
 unsigned long lastMQTTReconnectAttempt = 0;
 
 String storedSSID = "";
@@ -561,18 +570,53 @@ void handleMQTTMessage(char* topic, byte* payload, unsigned int length) {
     } else {
       Serial.println("[MQTT] Command rejected — OTA update in progress");
     }
+  } else if (String(topic) == mqttUpdateTopic) {
+    Serial.println("\n========================================");
+    Serial.println("  OTA Command Received via MQTT");
+    Serial.println("========================================");
+    Serial.println("Payload: " + message);
+    
+    if (firmwareDownloadUrl != "") {
+      Serial.println("[OTA] Starting OTA from: " + firmwareDownloadUrl);
+      otaInProgress = true;
+      webSocket.disconnect(); // Gracefully disconnect clients
+      
+      t_httpUpdate_return ret = ESPhttpUpdate.update(wifiClientHttp, firmwareDownloadUrl);
+      
+      switch (ret) {
+        case HTTP_UPDATE_FAILED:
+          Serial.printf("[OTA] Update failed (%d): %s\n", ESPhttpUpdate.getLastError(), ESPhttpUpdate.getLastErrorString().c_str());
+          otaInProgress = false;
+          break;
+        case HTTP_UPDATE_NO_UPDATES:
+          Serial.println("[OTA] No updates available.");
+          otaInProgress = false;
+          break;
+        case HTTP_UPDATE_OK:
+          Serial.println("[OTA] Update successful. Restarting...");
+          break;
+      }
+    } else {
+      Serial.println("[OTA] Failed: No firmware URL available.");
+    }
   }
 }
 
 void connectToMQTT() {
+  if (mqttHost == "") {
+    Serial.println("[MQTT] Cannot connect: MQTT broker details missing. Did bootstrap fail?");
+    return;
+  }
+  
   if (!mqttClient.connected()) {
     Serial.println("[MQTT] Connecting to MQTT...");
-    if (mqttClient.connect(deviceId.c_str(), MQTT_USER, MQTT_PASSWORD)) {
+    mqttClient.setServer(mqttHost.c_str(), mqttPort);
+    
+    if (mqttClient.connect(deviceId.c_str(), mqttUser.c_str(), mqttPassword.c_str())) {
       Serial.println("[MQTT] Connected.");
       mqttClient.subscribe(mqttCommandTopic.c_str());
-      Serial.println("[MQTT] Subscribed:");
-      Serial.println(mqttCommandTopic);
-      // Publish current state immediately upon connecting
+      mqttClient.subscribe(mqttUpdateTopic.c_str());
+      Serial.println("[MQTT] Subscribed to commands and updates.");
       publishLedState();
     } else {
       Serial.print("[MQTT] Failed, rc=");
@@ -701,139 +745,57 @@ void handleDeviceInfo() {
 //   - LED commands are blocked via the otaInProgress flag
 //   - If the update fails, the old firmware continues running
 
-// ── handleOTAUpload() ───────────────────────────────────────
-// Called repeatedly by ESP8266WebServer as multipart upload
-// data arrives. Each call delivers one chunk of the firmware.
-// We stream directly to flash — no RAM buffering needed.
-void handleOTAUpload() {
-  HTTPUpload& upload = httpServer.upload();
-
-  switch (upload.status) {
-
-    case UPLOAD_FILE_START: {
-      // ── Upload Starting ──
-      // The client has begun sending the firmware file.
-      // We close WebSocket connections to free memory and
-      // prevent interference during the flash write.
-      Serial.println("\n========================================");
-      Serial.println("  OTA Update Requested");
-      Serial.println("========================================");
-      Serial.printf("[OTA] Filename: %s\n", upload.filename.c_str());
-
-      otaInProgress = true;
-
-      // Gracefully disconnect all WebSocket clients
-      webSocket.disconnect();
-      Serial.println("[OTA] WebSocket connections closed");
-
-      // Get the total firmware size from the Content-Length header.
-      // This tells Update how much flash to allocate.
-      uint32_t maxSketchSpace = (ESP.getFreeSketchSpace() - 0x1000) & 0xFFFFF000;
-      Serial.printf("[OTA] Available flash space: %u bytes\n", maxSketchSpace);
-
-      if (!Update.begin(maxSketchSpace)) {
-        Serial.println("[OTA] ERROR: Not enough flash space!");
-        Update.printError(Serial);
-      }
-    } break;
-
-    case UPLOAD_FILE_WRITE: {
-      // ── Receiving Data ──
-      // Write each chunk directly to flash as it arrives.
-      // This avoids buffering the entire firmware in RAM.
-      if (Update.write(upload.buf, upload.currentSize) != upload.currentSize) {
-        Serial.println("[OTA] ERROR: Flash write failed!");
-        Update.printError(Serial);
-      } else {
-        // Print progress percentage
-        static uint32_t totalReceived = 0;
-        totalReceived += upload.currentSize;
-        // Progress is approximate since we don't know total size here
-        Serial.printf("[OTA] Received: %u bytes\n", totalReceived);
-      }
-    } break;
-
-    case UPLOAD_FILE_END: {
-      // ── Upload Complete ──
-      // Finalize the update. Update.end(true) sets the new
-      // firmware as the boot image.
-      if (Update.end(true)) {
-        Serial.printf("[OTA] Firmware Update Complete! Total: %u bytes\n", upload.totalSize);
-        Serial.println("[OTA] Device will restart...");
-      } else {
-        Serial.println("[OTA] ERROR: Firmware validation failed!");
-        Update.printError(Serial);
-        otaInProgress = false;
-      }
-      Serial.println("========================================\n");
-    } break;
-
-    case UPLOAD_FILE_ABORTED: {
-      // ── Upload Aborted ──
-      // The client disconnected or an error occurred mid-transfer.
-      Update.end();
-      otaInProgress = false;
-      Serial.println("[OTA] Upload aborted!");
-      Serial.println("========================================\n");
-    } break;
-
-    default:
-      break;
-  }
-}
-
-// ── handleOTAResult() ───────────────────────────────────────
-// Called after the upload handler finishes. Sends the HTTP
-// response back to the client indicating success or failure.
-void handleOTAResult() {
-  httpServer.sendHeader("Access-Control-Allow-Origin", "*");
-
-  if (Update.hasError()) {
-    // Update failed — send error details
-    String errorMsg = Update.getErrorString();
-    Serial.printf("[OTA] Sending error response: %s\n", errorMsg.c_str());
-
-    String json = "{\"status\":\"error\",\"message\":\"" + errorMsg + "\"}";
-    httpServer.send(500, "application/json", json);
-    otaInProgress = false;
+// ── downloadBootstrap() ─────────────────────────────────────
+bool downloadBootstrap() {
+  Serial.println("\n========================================");
+  Serial.println("  Requesting Bootstrap Configuration");
+  Serial.println("========================================");
+  
+  HTTPClient http;
+  String url = "http://" + String(BACKEND_SERVER_IP) + ":" + String(BACKEND_SERVER_PORT) + "/devices/" + deviceId + "/bootstrap";
+  Serial.println("  URL: " + url);
+  
+  http.begin(wifiClientHttp, url);
+  int httpCode = http.GET();
+  
+  if (httpCode == HTTP_CODE_OK) {
+    String payload = http.getString();
+    Serial.println("  Response:");
+    Serial.println(payload);
+    
+    // Parse JSON
+    JsonDocument doc;
+    DeserializationError error = deserializeJson(doc, payload);
+    
+    if (error) {
+      Serial.print(F("  deserializeJson() failed: "));
+      Serial.println(error.f_str());
+      http.end();
+      return false;
+    }
+    
+    mqttHost = doc["mqtt"]["host"].as<String>();
+    mqttPort = doc["mqtt"]["port"] | 1883;
+    mqttUser = doc["mqtt"]["username"].as<String>();
+    mqttPassword = doc["mqtt"]["password"].as<String>();
+    
+    firmwareDownloadUrl = doc["firmware"]["downloadUrl"].as<String>();
+    
+    Serial.println("  Bootstrap successful.");
+    http.end();
+    return true;
   } else {
-    // Update succeeded — send success and schedule restart
-    Serial.println("[OTA] Sending success response");
-    httpServer.send(200, "application/json",
-      "{\"status\":\"success\",\"message\":\"Firmware updated successfully\"}");
-    pendingRestart = true;
+    Serial.printf("  Failed, HTTP code: %d\n", httpCode);
+    http.end();
+    return false;
   }
 }
-
-// ── initializeOTAEndpoints() ────────────────────────────────
-// Registers the OTA firmware update endpoint on the HTTP server.
-//
-// ESP8266WebServer uses a two-handler pattern for file uploads:
-//   1st handler (handleOTAResult): runs AFTER the upload completes
-//   2nd handler (handleOTAUpload): called for each data chunk
-//
-// This is organized so authentication can easily be added
-// in a future iteration by wrapping handleOTAResult.
-void initializeOTAEndpoints() {
-  httpServer.on("/update", HTTP_POST, handleOTAResult, handleOTAUpload);
-  httpServer.on("/update", HTTP_OPTIONS, handleOptions);
-  Serial.println("[OTA] OTA update endpoint registered: POST /update");
-}
-
 
 void startHTTPServer() {
-  // Route table:
-  //   GET  /device-info    → Device name, firmware version, hostname
-  //   POST /factory-reset  → Clear EEPROM and restart
-  //   POST /update         → OTA firmware upload
-  //   OPTIONS (any)        → CORS preflight
   httpServer.on("/device-info", HTTP_GET, handleDeviceInfo);
   httpServer.on("/device-info", HTTP_OPTIONS, handleOptions);
   httpServer.on("/factory-reset", HTTP_POST, handleFactoryReset);
   httpServer.on("/factory-reset", HTTP_OPTIONS, handleOptions);
-
-  // Register OTA endpoints
-  initializeOTAEndpoints();
 
   httpServer.begin();
   Serial.println("[HTTP] Web server started on port 80");
@@ -925,13 +887,12 @@ void setup() {
       // 5. Print all network info (IP, hostname, SSID)
       printNetworkInfo();
 
-      // 5.5 Setup MQTT
-      wifiClient.setInsecure(); // Required for port 8883 (TLS)
-      // Note: deviceId, mqttCommandTopic, and mqttStateTopic are now hardcoded at the top of the file
-      
-      mqttClient.setServer(MQTT_HOST, MQTT_PORT);
-      mqttClient.setCallback(handleMQTTMessage);
-      connectToMQTT();
+      // 5.5 Setup MQTT via Bootstrap
+      if (downloadBootstrap()) {
+        wifiClient.setInsecure(); // Required for port 8883 (TLS)
+        mqttClient.setCallback(handleMQTTMessage);
+        connectToMQTT();
+      }
 
       // 6. Start servers
       startWebSocketServer();

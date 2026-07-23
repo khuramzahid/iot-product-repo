@@ -158,6 +158,11 @@ if ! arduino-cli lib list 2>/dev/null | grep -q "PubSubClient"; then
   arduino-cli lib install "PubSubClient"
 fi
 
+if ! arduino-cli lib list 2>/dev/null | grep -q "ArduinoJson"; then
+  print_warn "Installing ArduinoJson library..."
+  arduino-cli lib install "ArduinoJson"
+fi
+
 print_ok "All required libraries installed"
 
 # ── Step 4: Compile ──────────────────────────────────────────

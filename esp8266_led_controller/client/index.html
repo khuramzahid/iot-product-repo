@@ -40,8 +40,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>ESP8266 LED Controller</title>
-  <script src="https://cdnjs.cloudflare.com/ajax/libs/paho-mqtt/1.1.0/paho-mqtt.min.js"></script>
-  <style>
+    <style>
     /* ── Reset & Base ─────────────────────────────── */
     *,
     *::before,
@@ -508,14 +507,11 @@
 
     <!-- Connection Status Badges -->
     <div style="display: flex; gap: 10px; justify-content: center; margin-bottom: 28px;">
-      <div class="connection-status disconnected" id="wsConnectionStatus" style="margin-bottom: 0;">
+      <div class="connection-status disconnected" id="backendConnectionStatus" style="margin-bottom: 0;">
         <span class="dot"></span>
-        <span id="wsConnectionText">WS: Disconnected</span>
+        <span id="backendConnectionText">Backend: Disconnected</span>
       </div>
-      <div class="connection-status disconnected" id="mqttConnectionStatus" style="margin-bottom: 0;">
-        <span class="dot"></span>
-        <span id="mqttConnectionText">MQTT: Disconnected</span>
-      </div>
+      
     </div>
 
     <!-- LED State Display -->
@@ -538,13 +534,7 @@
     <div style="height: 1px; background: rgba(255,255,255,0.1); margin: 24px 0;"></div>
 
     <!-- WebSocket Toggle -->
-    <div class="toggle-container">
-      <span class="toggle-label">Enable WebSocket</span>
-      <label class="switch">
-        <input type="checkbox" id="wsToggle" checked onchange="toggleWebSocket()">
-        <span class="slider"></span>
-      </label>
-    </div>
+    
 
     <button class="btn btn-reset" id="btnReset" onclick="factoryReset()">
       ⚠️ Factory Reset Device
@@ -561,8 +551,7 @@
       </div>
 
       <div class="file-upload" id="fileUploadArea">
-        <input type="file" id="firmwareFile" accept=".bin" />
-        <label for="firmwareFile" id="fileLabel">📁 Choose Firmware (.bin)</label>
+        <label id="fileLabel">📦 Trigger OTA Update (v1.1.0)</label>
       </div>
 
       <div class="progress-container hidden" id="progressContainer">

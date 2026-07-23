@@ -1,0 +1,26 @@
+version: '3.8'
+
+services:
+  firmware-service:
+    build:
+      context: ./firmware-service
+    ports:
+      - "8080:8080"
+    networks:
+      - iot-network
+    restart: unless-stopped
+    volumes:
+      - ./firmware-service/firmware:/usr/src/app/firmware
+
+  device-management-service:
+    build:
+      context: ./device-management-service
+    ports:
+      - "3000:3000"
+    networks:
+      - iot-network
+    restart: unless-stopped
+
+networks:
+  iot-network:
+    driver: bridge
