@@ -511,7 +511,10 @@
         <span class="dot"></span>
         <span id="backendConnectionText">Backend: Disconnected</span>
       </div>
-      
+      <div class="connection-status disconnected" id="wsConnectionStatus" style="margin-bottom: 0;">
+        <span class="dot"></span>
+        <span id="wsConnectionText">WS: Disconnected</span>
+      </div>
     </div>
 
     <!-- LED State Display -->
@@ -550,23 +553,14 @@
         <span class="version-value" id="firmwareVersion">—</span>
       </div>
 
-      <div class="file-upload" id="fileUploadArea">
-        <label id="fileLabel">📦 Trigger OTA Update (v1.1.0)</label>
-      </div>
-
-      <div class="progress-container hidden" id="progressContainer">
-        <div class="progress-bar" id="progressBar" style="width: 0%"></div>
-        <span class="progress-text" id="progressText">0%</span>
-      </div>
-
       <p class="ota-status hidden" id="otaStatus"></p>
 
-      <button class="btn btn-upload" id="btnUpload" onclick="uploadFirmware()" disabled>
-        📦 Upload Firmware
+      <button class="btn btn-upload" id="btnUpload" onclick="triggerOTA()">
+        📦 Trigger OTA Update
       </button>
     </div>
 
-    <p class="footer">WebSocket Client — Iteration 5 · OTA Updates</p>
+    <p class="footer">REST Client — Microservice Architecture</p>
   </div>
 
   <script>
@@ -574,677 +568,265 @@
     // ║              CONFIGURATION                               ║
     // ╚══════════════════════════════════════════════════════════╝
 
-    // mDNS hostname of the ESP8266 device.
-    // The device advertises itself as "iot-led.local" on the
-    // local network using Multicast DNS (mDNS).
-    // No IP address configuration needed!
-    const ESP_HOST = "iot-led.local";
-
-    // WebSocket connection URL using the mDNS hostname
-    const WS_URL = `ws://${ESP_HOST}:81`;
-
-    // How often to retry the connection when disconnected (ms)
-    const RECONNECT_INTERVAL = 3000;
-
-    // MQTT Configuration
-    const MQTT_BROKER = "6f47e0c2d52b468b8260eab7dae9544a.s1.eu.hivemq.cloud";
-    const MQTT_PORT = 8884; // WebSocket TLS port for HiveMQ Cloud
-    const MQTT_USER = "HIVEMQ_TEST_USER"; // Replace with your HiveMQ Username
-    const MQTT_PASSWORD = "12345678"; // Replace with your HiveMQ Password
-
-    // Device ID — must match the deviceId in the ESP8266 firmware
+    const BACKEND_URL = "http://localhost:3000";
     const DEVICE_ID = "1234567890123456";
-    const MQTT_COMMAND_TOPIC = `iot/${DEVICE_ID}/command`;
-    const MQTT_STATE_TOPIC = `iot/${DEVICE_ID}/state`;
+    const POLLING_INTERVAL = 2000; // Poll backend every 2 seconds
 
+    const ESP_HOST = "iot-led.local";
+    const WS_URL = `ws://${ESP_HOST}:81`;
+    const WS_RECONNECT_INTERVAL = 3000;
 
     // ╔══════════════════════════════════════════════════════════╗
     // ║              DOM REFERENCES                               ║
     // ╚══════════════════════════════════════════════════════════╝
 
+    const backendConnectionStatusEl = document.getElementById('backendConnectionStatus');
+    const backendConnectionTextEl = document.getElementById('backendConnectionText');
     const wsConnectionStatusEl = document.getElementById('wsConnectionStatus');
     const wsConnectionTextEl = document.getElementById('wsConnectionText');
-    const mqttConnectionStatusEl = document.getElementById('mqttConnectionStatus');
-    const mqttConnectionTextEl = document.getElementById('mqttConnectionText');
     const ledIconEl = document.getElementById('ledIcon');
     const ledStateEl = document.getElementById('ledState');
     const btnOn = document.getElementById('btnOn');
     const btnOff = document.getElementById('btnOff');
-
-    // OTA DOM references
-    const firmwareVersionEl = document.getElementById('firmwareVersion');
-    const firmwareFileEl = document.getElementById('firmwareFile');
-    const fileLabelEl = document.getElementById('fileLabel');
-    const fileUploadArea = document.getElementById('fileUploadArea');
-    const progressContainer = document.getElementById('progressContainer');
-    const progressBar = document.getElementById('progressBar');
-    const progressText = document.getElementById('progressText');
-    const otaStatus = document.getElementById('otaStatus');
-    const btnUpload = document.getElementById('btnUpload');
     const btnReset = document.getElementById('btnReset');
-    const cardEl = document.querySelector('.card');
+    const btnUpload = document.getElementById('btnUpload');
+    const otaStatus = document.getElementById('otaStatus');
+    const firmwareVersionEl = document.getElementById('firmwareVersion');
 
-    // OTA state flag
-    let otaInProgress = false;
-
+    let pollingTimer = null;
+    let backendConnected = false;
+    let lastKnownVersion = '—';
 
     // ╔══════════════════════════════════════════════════════════╗
-    // ║              WEBSOCKET CLIENT                             ║
+    // ║              REST API CLIENT                              ║
+    // ╚══════════════════════════════════════════════════════════╝
+
+    function updateConnectionStatus(connected) {
+      if (connected && !backendConnected) {
+        backendConnectionStatusEl.className = 'connection-status connected';
+        backendConnectionTextEl.textContent = 'Backend: Connected';
+        backendConnected = true;
+        updateButtonState(true);
+      } else if (!connected && backendConnected) {
+        backendConnectionStatusEl.className = 'connection-status disconnected';
+        backendConnectionTextEl.textContent = 'Backend: Disconnected';
+        backendConnected = false;
+        updateButtonState(false);
+      }
+    }
+
+    function updateButtonState(enabled) {
+      btnOn.disabled = !enabled;
+      btnOff.disabled = !enabled;
+      btnReset.disabled = !enabled;
+      btnUpload.disabled = !enabled;
+    }
+
+    function updateLEDDisplay(state) {
+      const isOn = (state === 'ON');
+      ledIconEl.className = 'led-icon ' + (isOn ? 'on' : 'off');
+      ledStateEl.textContent = state;
+      ledStateEl.className = 'status-value ' + (isOn ? 'on' : 'off');
+    }
+
+    // ── fetchState() ─────────────────────────────────────────
+    // Periodically polls the backend for the device state
+    async function fetchState() {
+      try {
+        const response = await fetch(`${BACKEND_URL}/devices/${DEVICE_ID}/state`);
+        if (response.ok) {
+          const data = await response.json();
+          updateConnectionStatus(true);
+          
+          if (data.led) {
+            updateLEDDisplay(data.led);
+          }
+          
+          // Optionally display device online status if provided by backend
+          // Assuming backend might update version in state if available
+        } else {
+          throw new Error('Backend returned ' + response.status);
+        }
+      } catch (err) {
+        console.error('[HTTP] Failed to fetch state:', err);
+        updateConnectionStatus(false);
+      }
+    }
+
+    // ── sendCommand() ────────────────────────────────────────
+    // Sends LED command to backend
+    async function sendCommand(command) {
+      if (!backendConnected) return;
+      
+      const endpoint = command === 'LED_ON' ? 'on' : 'off';
+      console.log(`[HTTP] Sending command: ${command}`);
+      
+      try {
+        const response = await fetch(`${BACKEND_URL}/devices/${DEVICE_ID}/led/${endpoint}`, {
+          method: 'POST'
+        });
+        
+        if (!response.ok) {
+          console.error('[HTTP] Command failed:', response.status);
+        }
+      } catch (err) {
+        console.error('[HTTP] Error sending command:', err);
+      }
+    }
+
+    // ── factoryReset() ─────────────────────────────────────
+    async function factoryReset() {
+      if (!confirm("Are you sure? This will erase WiFi credentials on the device.")) {
+        return;
+      }
+      
+      console.log('[HTTP] Requesting factory reset via backend...');
+      try {
+        const response = await fetch(`${BACKEND_URL}/devices/${DEVICE_ID}/factory-reset`, {
+          method: 'POST'
+        });
+        
+        if (response.ok) {
+          alert("Factory reset command sent via backend.");
+        } else {
+          alert("Failed to send factory reset command.");
+        }
+      } catch (err) {
+        console.error('[HTTP] Error during reset:', err);
+        alert("Error: Could not reach the backend.");
+      }
+    }
+
+    // ── triggerOTA() ───────────────────────────────────────
+    // Triggers OTA update via backend
+    async function triggerOTA() {
+      if (!confirm('Trigger firmware update?\n\nThe device will download the latest firmware and restart.')) {
+        return;
+      }
+
+      console.log('[OTA] Triggering OTA update via backend...');
+      
+      otaStatus.textContent = 'Triggering OTA...';
+      otaStatus.className = 'ota-status info';
+      otaStatus.classList.remove('hidden');
+      updateButtonState(false);
+
+      try {
+        const response = await fetch(`${BACKEND_URL}/devices/${DEVICE_ID}/ota`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ version: '1.1.0' })
+        });
+        
+        if (response.ok) {
+          otaStatus.textContent = '✓ OTA command sent successfully. Device is updating...';
+          otaStatus.className = 'ota-status success';
+        } else {
+          otaStatus.textContent = '✗ Failed to trigger OTA update.';
+          otaStatus.className = 'ota-status error';
+        }
+      } catch (err) {
+        console.error('[HTTP] Network error during OTA trigger:', err);
+        otaStatus.textContent = '✗ Network error. Could not reach the backend.';
+        otaStatus.className = 'ota-status error';
+      }
+      
+      setTimeout(() => updateButtonState(backendConnected), 3000);
+    }
+
+    // ╔══════════════════════════════════════════════════════════╗
+    // ║              WEBSOCKET CLIENT (Local Real-Time)           ║
     // ╚══════════════════════════════════════════════════════════╝
 
     let socket = null;
-    let reconnectTimer = null;
-    let wsEnabled = true;
+    let wsReconnectTimer = null;
+    let wsConnected = false;
 
-    function toggleWebSocket() {
-      const toggle = document.getElementById('wsToggle');
-      wsEnabled = toggle.checked;
+    function updateWSConnectionStatus(status) {
+      const classMap = {
+        'connected': 'connected',
+        'disconnected': 'disconnected',
+        'reconnecting': 'reconnecting'
+      };
+      wsConnectionStatusEl.className = 'connection-status ' + (classMap[status] || 'disconnected');
       
-      if (wsEnabled) {
-        connect();
-      } else {
-        if (socket) {
-          // Temporarily override onclose so we don't trigger auto-reconnect
-          socket.onclose = function () {
-            console.log('[WS] Connection closed manually');
-            updateWSConnectionStatus('disconnected');
-            updateButtonState();
-          };
-          socket.close();
-          socket = null;
-        }
-        if (reconnectTimer) {
-          clearTimeout(reconnectTimer);
-          reconnectTimer = null;
-        }
-        updateWSConnectionStatus('disconnected');
-        updateButtonState();
+      switch (status) {
+        case 'connected':
+          wsConnectionTextEl.textContent = 'WS: Connected';
+          wsConnected = true;
+          break;
+        case 'disconnected':
+          wsConnectionTextEl.textContent = 'WS: Disconnected';
+          wsConnected = false;
+          break;
+        case 'reconnecting':
+          wsConnectionTextEl.textContent = 'WS: Reconnecting...';
+          wsConnected = false;
+          break;
       }
     }
 
-    function updateButtonState() {
-      const wsReady = socket && socket.readyState === WebSocket.OPEN;
-      const mqttReady = mqttClient !== null && mqttClient.isConnected();
-      const canSend = (wsReady || mqttReady) && !otaInProgress;
-
-      btnOn.disabled = !canSend;
-      btnOff.disabled = !canSend;
-    }
-
-
-    // ── connect() ────────────────────────────────────────────
-    // Creates a new WebSocket connection to the ESP8266 and
-    // registers all event handlers.
-    function connect() {
-      if (!wsEnabled) return;
-
-      // Clean up any existing connection attempt
-      if (socket) {
-        socket.close();
-      }
-
-      console.log(`[WS] Resolving ${ESP_HOST} and connecting to ${WS_URL}...`);
-      updateConnectionStatus('resolving');
-
+    function connectWS() {
+      if (socket) socket.close();
+      
+      console.log(`[WS] Connecting to ${WS_URL}...`);
+      updateWSConnectionStatus('reconnecting');
+      
       socket = new WebSocket(WS_URL);
-
-      // ── Connection Opened ──
-      // Fired when the WebSocket handshake succeeds.
-      // This means the mDNS hostname resolved AND the TCP
-      // connection to the WebSocket server was established.
+      
       socket.onopen = function () {
         console.log('[WS] Connected!');
-        updateConnectionStatus('connected');
-
-        // Enable the buttons now that we're connected
-        updateButtonState();
-
-        // Fetch the current firmware version from the device
-        fetchDeviceInfo();
-
-        // If we just finished an OTA update, reset the OTA UI
-        if (otaInProgress) {
-          otaInProgress = false;
-          lockControls(false);
-          cardEl.classList.remove('updating');
-        }
-
-        // Clear any pending reconnect timer
-        if (reconnectTimer) {
-          clearTimeout(reconnectTimer);
-          reconnectTimer = null;
+        updateWSConnectionStatus('connected');
+        if (wsReconnectTimer) {
+          clearTimeout(wsReconnectTimer);
+          wsReconnectTimer = null;
         }
       };
-
-      // ── Message Received ──
-      // Fired when the ESP8266 sends a message.
-      // We expect messages in the format: LED_STATE:ON or LED_STATE:OFF
+      
       socket.onmessage = function (event) {
         console.log('[WS] Received:', event.data);
-
         if (event.data.startsWith('LED_STATE:')) {
           const state = event.data.split(':')[1];
           updateLEDDisplay(state);
         }
       };
-
-      // ── Connection Closed ──
-      // Fired when the connection is closed (by either side).
-      // During OTA, this is expected — the device closes WebSocket
-      // connections before writing to flash.
+      
       socket.onclose = function () {
         console.log('[WS] Connection closed');
-
-        if (otaInProgress) {
-          // During OTA, show "restarting" instead of "disconnected"
-          updateWSConnectionStatus('reconnecting');
-          wsConnectionTextEl.textContent = 'WS: Device Restarting...';
-        } else {
-          updateWSConnectionStatus('disconnected');
-        }
-
-        // Disable buttons while disconnected if MQTT also not available
-        updateButtonState();
-
-        // Schedule a reconnection attempt
-        scheduleReconnect();
+        updateWSConnectionStatus('disconnected');
+        scheduleWSReconnect();
       };
-
-      // ── Connection Error ──
-      // Fired when a WebSocket error occurs.
-      // This could mean the mDNS hostname could not be resolved,
-      // or the device is unreachable on the network.
+      
       socket.onerror = function (error) {
-        console.error('[WS] Error — hostname resolution or connection failed:', error);
-        updateWSConnectionStatus('failed');
-        // The onclose handler will fire after this,
-        // so reconnection is handled there.
+        console.error('[WS] Error:', error);
+        updateWSConnectionStatus('disconnected');
       };
     }
-
-
-    // ── sendCommand() ────────────────────────────────────────
-    // Sends a text command to the ESP8266 over WebSocket.
-    // Called when the user clicks a button.
-    function sendCommand(command) {
-      if (socket && socket.readyState === WebSocket.OPEN) {
-        console.log('[WS] Sending:', command);
-        socket.send(command);
-      } else if (mqttClient !== null && mqttClient.isConnected()) {
-        console.log('[MQTT] Sending fallback command:', command);
-        const message = new Paho.Message(command);
-        message.destinationName = MQTT_COMMAND_TOPIC;
-        mqttClient.send(message);
-      } else {
-        console.warn('[CMD] Cannot send — neither WS nor MQTT is connected');
-      }
+    
+    function scheduleWSReconnect() {
+      if (wsReconnectTimer) return;
+      console.log(`[WS] Reconnecting in ${WS_RECONNECT_INTERVAL / 1000}s...`);
+      wsReconnectTimer = setTimeout(() => {
+        wsReconnectTimer = null;
+        connectWS();
+      }, WS_RECONNECT_INTERVAL);
     }
-
-
-    // ── scheduleReconnect() ──────────────────────────────────
-    // Waits a few seconds and then tries to reconnect.
-    // This runs automatically whenever the connection drops.
-    function scheduleReconnect() {
-      if (!wsEnabled) return; // Do not reconnect if disabled
-      if (reconnectTimer) return;  // Already scheduled
-
-      console.log(`[WS] Reconnecting in ${RECONNECT_INTERVAL / 1000}s...`);
-      updateWSConnectionStatus('reconnecting');
-
-      reconnectTimer = setTimeout(function () {
-        reconnectTimer = null;
-        connect();
-      }, RECONNECT_INTERVAL);
-    }
-
-
-    // ╔══════════════════════════════════════════════════════════╗
-    // ║              UI UPDATE FUNCTIONS                          ║
-    // ╚══════════════════════════════════════════════════════════╝
-
-
-    // ── updateLEDDisplay() ───────────────────────────────────
-    // Updates the LED icon and status text based on the state
-    // received from the ESP8266.
-    function updateLEDDisplay(state) {
-      const isOn = (state === 'ON');
-
-      // Update the LED icon
-      ledIconEl.className = 'led-icon ' + (isOn ? 'on' : 'off');
-
-      // Update the status text
-      ledStateEl.textContent = state;
-      ledStateEl.className = 'status-value ' + (isOn ? 'on' : 'off');
-    }
-
-
-    // ── updateWSConnectionStatus() ─────────────────────────────
-    // Updates the connection badge at the top of the card.
-    function updateWSConnectionStatus(status) {
-      const classMap = {
-        'resolving': 'reconnecting',
-        'connected': 'connected',
-        'disconnected': 'disconnected',
-        'reconnecting': 'reconnecting',
-        'failed': 'disconnected'
-      };
-      wsConnectionStatusEl.className = 'connection-status ' + (classMap[status] || status);
-
-      switch (status) {
-        case 'resolving':
-          wsConnectionTextEl.textContent = 'WS: Resolving...';
-          break;
-        case 'connected':
-          wsConnectionTextEl.textContent = 'WS: Connected';
-          break;
-        case 'disconnected':
-          wsConnectionTextEl.textContent = 'WS: Disconnected';
-          break;
-        case 'reconnecting':
-          wsConnectionTextEl.textContent = 'WS: Reconnecting...';
-          break;
-        case 'failed':
-          wsConnectionTextEl.textContent = 'WS: Failed';
-          break;
-      }
-    }
-
-    function updateMQTTConnectionStatus(status) {
-      const classMap = {
-        'connected': 'connected',
-        'disconnected': 'disconnected',
-        'reconnecting': 'reconnecting',
-        'failed': 'disconnected'
-      };
-      mqttConnectionStatusEl.className = 'connection-status ' + (classMap[status] || status);
-
-      switch (status) {
-        case 'connected':
-          mqttConnectionTextEl.textContent = 'MQTT: Connected';
-          break;
-        case 'disconnected':
-          mqttConnectionTextEl.textContent = 'MQTT: Disconnected';
-          break;
-        case 'reconnecting':
-          mqttConnectionTextEl.textContent = 'MQTT: Connecting...';
-          break;
-        case 'failed':
-          mqttConnectionTextEl.textContent = 'MQTT: Failed';
-          break;
-      }
-    }
-
-
-    // ── factoryReset() ─────────────────────────────
-    // Sends a POST request to the ESP8266 to clear EEPROM and restart
-    function factoryReset() {
-      if (!confirm("Are you sure? This will erase WiFi credentials and restart the device.")) {
-        return;
-      }
-      console.log('[HTTP] Requesting factory reset...');
-      fetch(`http://${ESP_HOST}/factory-reset`, { method: 'POST' })
-        .then(res => {
-          if (res.ok) {
-            alert("Device is restarting...\n\nReconnect to the 'ESP8266-Setup' AP, then open http://192.168.4.1 to configure WiFi again.");
-            if (socket) socket.close();
-          } else {
-            alert("Failed to factory reset device.");
-          }
-        })
-        .catch(err => {
-          console.error('Error during reset:', err);
-          alert("Error: Could not reach the device.\nMake sure your computer supports mDNS (.local) hostname resolution.");
-        });
-    }
-
-
-    // ╔══════════════════════════════════════════════════════════╗
-    // ║              OTA FIRMWARE UPDATE                          ║
-    // ╚══════════════════════════════════════════════════════════╝
-
-
-    // ── fetchDeviceInfo() ────────────────────────────────────
-    // Fetches device name, firmware version, and hostname from
-    // the ESP8266's /device-info endpoint. Called on every
-    // WebSocket connect/reconnect to keep the version current.
-    function fetchDeviceInfo() {
-      console.log('[HTTP] Fetching device info...');
-      fetch(`http://${ESP_HOST}/device-info`)
-        .then(res => res.json())
-        .then(info => {
-          console.log('[HTTP] Device info:', info);
-          firmwareVersionEl.textContent = info.firmwareVersion || '—';
-        })
-        .catch(err => {
-          console.warn('[HTTP] Could not fetch device info:', err);
-          firmwareVersionEl.textContent = '—';
-        });
-    }
-
-
-    // ── File Input Change Handler ────────────────────────────
-    // Updates the label text and enables the upload button when
-    // the user selects a .bin file.
-    firmwareFileEl.addEventListener('change', function () {
-      if (this.files.length > 0) {
-        const file = this.files[0];
-        fileLabelEl.textContent = '📄 ' + file.name + ' (' + Math.round(file.size / 1024) + ' KB)';
-        fileUploadArea.classList.add('has-file');
-        btnUpload.disabled = false;
-
-        // Reset any previous status
-        otaStatus.classList.add('hidden');
-        progressContainer.classList.add('hidden');
-      } else {
-        fileLabelEl.textContent = '📁 Choose Firmware (.bin)';
-        fileUploadArea.classList.remove('has-file');
-        btnUpload.disabled = true;
-      }
-    });
-
-
-    // ── uploadFirmware() ─────────────────────────────────────
-    // Uploads the selected .bin file to the ESP8266 via HTTP POST.
-    // Uses XMLHttpRequest instead of Fetch because Fetch does not
-    // support upload progress events (xhr.upload.onprogress).
-    //
-    // Flow:
-    //   1. Validate file is selected
-    //   2. Lock all controls to prevent interference
-    //   3. Show progress bar
-    //   4. POST file to /update as multipart/form-data
-    //   5. On success: show message, wait for reboot, auto-reconnect
-    //   6. On error: show error message, unlock controls
-    function uploadFirmware() {
-      const file = firmwareFileEl.files[0];
-      if (!file) {
-        showOTAStatus('No file selected.', 'error');
-        return;
-      }
-
-      // Confirm before uploading
-      if (!confirm('Upload firmware "' + file.name + '"?\n\nThe device will restart after the update.')) {
-        return;
-      }
-
-      console.log('[OTA] Starting firmware upload:', file.name, file.size, 'bytes');
-
-      // Lock all controls and set OTA state
-      otaInProgress = true;
-      lockControls(true);
-      cardEl.classList.add('updating');
-
-      // Show progress bar
-      progressContainer.classList.remove('hidden');
-      progressBar.style.width = '0%';
-      progressText.textContent = '0%';
-      otaStatus.classList.add('hidden');
-
-      // Build the form data with the firmware file
-      const formData = new FormData();
-      formData.append('firmware', file, file.name);
-
-      // Use XMLHttpRequest for upload progress support
-      const xhr = new XMLHttpRequest();
-
-      // ── Upload Progress ──
-      // Fired periodically as data is sent to the device.
-      // We use this to update the progress bar.
-      xhr.upload.onprogress = function (event) {
-        if (event.lengthComputable) {
-          const percent = Math.round((event.loaded / event.total) * 100);
-          progressBar.style.width = percent + '%';
-          progressText.textContent = percent + '%';
-          console.log('[OTA] Progress:', percent + '%');
-        }
-      };
-
-      // ── Upload Complete ──
-      // Fired when the server responds (success or failure).
-      xhr.onload = function () {
-        console.log('[OTA] Response:', xhr.status, xhr.responseText);
-
-        try {
-          const response = JSON.parse(xhr.responseText);
-
-          if (xhr.status === 200 && response.status === 'success') {
-            // Success — device will restart
-            progressBar.style.width = '100%';
-            progressText.textContent = '100%';
-            showOTAStatus('✓ Firmware uploaded successfully. Device is restarting...', 'success');
-            console.log('[OTA] Upload successful, waiting for reboot...');
-            // The WebSocket onclose handler will show "Device Restarting..."
-            // and the onopen handler will reset the OTA UI after reconnect
-          } else {
-            // Server returned an error
-            showOTAStatus('✗ ' + (response.message || 'Firmware update failed.'), 'error');
-            resetOTAState();
-          }
-        } catch (e) {
-          showOTAStatus('✗ Unexpected response from device.', 'error');
-          resetOTAState();
-        }
-      };
-
-      // ── Network Error ──
-      // Fired if the request fails entirely (device unreachable, etc.)
-      xhr.onerror = function () {
-        console.error('[OTA] Network error during upload');
-        showOTAStatus('✗ Upload failed. Could not reach the device.', 'error');
-        resetOTAState();
-      };
-
-      // ── Timeout ──
-      xhr.ontimeout = function () {
-        console.error('[OTA] Upload timed out');
-        showOTAStatus('✗ Upload timed out.', 'error');
-        resetOTAState();
-      };
-
-      // Send the request — 2 minute timeout for large firmware files
-      xhr.open('POST', `http://${ESP_HOST}/update`);
-      xhr.timeout = 120000;
-      xhr.send(formData);
-    }
-
-
-    // ── lockControls() ──────────────────────────────────────
-    // Disables or enables all interactive controls.
-    // Called during OTA to prevent interference with the update.
-    function lockControls(locked) {
-      if (locked) {
-        btnOn.disabled = true;
-        btnOff.disabled = true;
-      } else {
-        updateButtonState();
-      }
-      btnReset.disabled = locked;
-      btnUpload.disabled = locked;
-      firmwareFileEl.disabled = locked;
-    }
-
-
-    // ── showOTAStatus() ─────────────────────────────────────
-    // Displays a status message in the OTA section.
-    // type: 'success', 'error', or 'info'
-    function showOTAStatus(message, type) {
-      otaStatus.textContent = message;
-      otaStatus.className = 'ota-status ' + type;
-      otaStatus.classList.remove('hidden');
-    }
-
-
-    // ── resetOTAState() ─────────────────────────────────────
-    // Resets the OTA UI after a failed upload so the user can
-    // try again. Does NOT reset on success (device reboots).
-    function resetOTAState() {
-      otaInProgress = false;
-      lockControls(false);
-      cardEl.classList.remove('updating');
-
-      // Re-enable upload button if file is still selected
-      if (firmwareFileEl.files.length > 0) {
-        btnUpload.disabled = false;
-      }
-
-      // Re-enable LED buttons only if connected
-      if (socket && socket.readyState === WebSocket.OPEN) {
-        btnOn.disabled = false;
-        btnOff.disabled = false;
-      }
-    }
-
-
-    // ╔══════════════════════════════════════════════════════════╗
-    // ║              MQTT CLIENT                                  ║
-    // ╚══════════════════════════════════════════════════════════╝
-
-    let mqttClient = null;
-    let mqttReconnectTimer = null;
-
-    function initMQTTClient() {
-      const clientId = "html_" + Math.random().toString(16).substring(2, 10);
-
-      console.log(
-        `[MQTT] Creating client — broker: ${MQTT_BROKER}, port: ${MQTT_PORT}, clientId: ${clientId}`
-      );
-
-      mqttClient = new Paho.Client(
-        MQTT_BROKER,
-        Number(MQTT_PORT),
-        "/mqtt",
-        clientId
-      );
-
-      mqttClient.onConnectionLost = function (responseObject) {
-        console.warn(
-          "[MQTT] Connection lost:",
-          responseObject.errorMessage,
-          "(code:",
-          responseObject.errorCode,
-          ")"
-        );
-
-        updateMQTTConnectionStatus("disconnected");
-        updateButtonState();
-        scheduleMQTTReconnect();
-      };
-
-      mqttClient.onMessageArrived = function (message) {
-        console.log(
-          "[MQTT] Message on",
-          message.destinationName,
-          "→",
-          message.payloadString
-        );
-
-        if (message.destinationName === MQTT_STATE_TOPIC) {
-          updateLEDDisplay(message.payloadString);
-        }
-      };
-
-      mqttClient.connect({
-        userName: MQTT_USER,
-        password: MQTT_PASSWORD,
-        useSSL: true,             // HiveMQ Cloud requires TLS
-        reconnect: false,         // You already implement your own reconnect logic
-
-        onSuccess: function () {
-          console.log("[MQTT] Connected");
-
-          updateMQTTConnectionStatus("connected");
-          updateButtonState();
-
-          mqttClient.subscribe(MQTT_STATE_TOPIC, {
-            qos: 1,
-            onSuccess: function () {
-              console.log("[MQTT] Subscribed:", MQTT_STATE_TOPIC);
-            },
-            onFailure: function (err) {
-              console.error("[MQTT] Subscribe failed:", err);
-            }
-          });
-        },
-
-        onFailure: function (err) {
-          console.error("[MQTT] Connection failed:", err);
-
-          updateMQTTConnectionStatus("disconnected");
-          updateButtonState();
-
-          scheduleMQTTReconnect();
-        }
-      });
-    }
-
-    function connectMQTT() {
-      // Create the client on first call
-      if (!mqttClient) {
-        initMQTTClient();
-      }
-
-      // Don't reconnect if already connected
-      if (mqttClient.isConnected()) {
-        console.log("[MQTT] Already connected, skipping.");
-        return;
-      }
-
-      updateMQTTConnectionStatus('reconnecting');
-      console.log(`[MQTT] Connecting to wss://${MQTT_BROKER}:${MQTT_PORT}/mqtt ...`);
-      console.log(`[MQTT] Using credentials — user: ${MQTT_USER}`);
-
-      const options = {
-        timeout: 10,
-        useSSL: true,
-        userName: MQTT_USER,
-        password: MQTT_PASSWORD,
-        onSuccess: function () {
-          console.log("[MQTT] ✓ Connected successfully!");
-          updateMQTTConnectionStatus('connected');
-          mqttClient.subscribe(MQTT_STATE_TOPIC);
-          console.log("[MQTT] Subscribed to:", MQTT_STATE_TOPIC);
-          updateButtonState();
-        },
-        onFailure: function (context, errorCode, errorMessage) {
-          console.error(`[MQTT] ✗ Connection failed — code: ${errorCode}, message: ${errorMessage}`);
-          updateMQTTConnectionStatus('failed');
-          updateButtonState();
-          scheduleMQTTReconnect();
-        }
-      };
-
-      try {
-        mqttClient.connect(options);
-      } catch (e) {
-        console.error("[MQTT] Exception during connect:", e);
-        updateMQTTConnectionStatus('failed');
-        scheduleMQTTReconnect();
-      }
-    }
-
-    function scheduleMQTTReconnect() {
-      if (mqttReconnectTimer) return;
-      console.log(`[MQTT] Will retry in ${RECONNECT_INTERVAL / 1000}s...`);
-      mqttReconnectTimer = setTimeout(function () {
-        mqttReconnectTimer = null;
-        connectMQTT();
-      }, RECONNECT_INTERVAL);
-    }
-
 
     // ╔══════════════════════════════════════════════════════════╗
     // ║              INITIALIZATION                               ║
     // ╚══════════════════════════════════════════════════════════╝
 
-    // Note: connect() replaces socket references with WS references.
-    function updateConnectionStatus(status) { updateWSConnectionStatus(status); }
+    function init() {
+      updateConnectionStatus(false);
+      updateWSConnectionStatus('disconnected');
+      
+      fetchState(); // Initial fetch
+      pollingTimer = setInterval(fetchState, POLLING_INTERVAL);
+      
+      connectWS(); // Start local real-time connection
+    }
 
-    // Start the WebSocket connection as soon as the page loads.
-    connect();
-
-    // Start MQTT connection immediately — no dependency on WebSocket or device discovery.
-    // The DEVICE_ID and topics are hardcoded to match the firmware.
-    connectMQTT();
+    init();
   </script>
 </body>
 
