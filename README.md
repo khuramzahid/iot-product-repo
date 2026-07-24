@@ -557,7 +557,15 @@ Provide:
 
 Follow these steps to run the complete Microservice Backend Architecture:
 
-## 1. Start the Backend Microservices
+### 1. Environment Configuration
+Copy the `.env.example` file to create your own `.env` file in the root directory:
+```bash
+cp .env.example .env
+```
+You can then edit `.env` to configure your specific MQTT broker credentials if needed.
+
+
+## 2. Start the Backend Microservices
 Both the `device-management-service` and `firmware-service` are orchestrated using Docker Compose.
 
 Open a terminal in the root of this repository and run:
@@ -567,7 +575,7 @@ docker-compose up --build
 - **Firmware Service** will be available at `http://localhost:8080`.
 - **Device Management Service** will be available at `http://localhost:3000`.
 
-## 2. Configure and Flash the ESP8266
+## 3. Configure and Flash the ESP8266
 The ESP8266 needs to know the IP address of your machine to fetch its configuration from the Firmware Service.
 
 1. Open `esp8266_led_controller/esp8266_led_controller.ino`.
@@ -578,13 +586,13 @@ The ESP8266 needs to know the IP address of your machine to fetch its configurat
 3. Change `"192.168.1.100"` to your computer's actual local Wi-Fi IP address.
 4. Compile and flash the firmware to your ESP8266 using the Arduino IDE or via USB using `./build.sh --upload`.
 
-## 3. Run the HTML Client
+## 4. Run the HTML Client
 1. Open the `esp8266_led_controller/client/index.html` file in any modern web browser.
 2. The UI will connect directly to the Device Management Service REST APIs running on `localhost:3000`.
 3. You should see "Backend: Connected". 
 4. You can now use the UI to toggle the LED, trigger OTA updates, or perform factory resets—all of which are routed through the NestJS backend via MQTT!
 
-## 4. Testing OTA Updates
+## 5. Testing OTA Updates
 1. Increment the `FIRMWARE_VERSION` in `esp8266_led_controller.ino` (e.g., to `"1.1.0"`).
 2. Run `./build.sh` to generate the new `.bin` file.
 3. Move the compiled `.bin` file to `firmware-service/firmware/latest.bin` (overwrite the dummy file).

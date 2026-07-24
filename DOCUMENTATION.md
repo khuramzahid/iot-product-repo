@@ -226,25 +226,25 @@ Triggers a factory reset on the device.
 
 1. Modify `FIRMWARE_VERSION` in the `.ino` file (e.g., change to `"1.0.1"`)
 2. Run `./build.sh` to generate a new `.bin`
-3. Open `client/index.html`
-4. Select the new `.bin` file
-5. Click "Upload Firmware"
-6. Verify the progress bar advances to 100%
-7. Verify the success message appears
-8. Wait for reconnection
-9. Verify the version display updates to "1.0.1"
+3. Move the `.bin` to `firmware-service/firmware/latest.bin`
+4. Open `client/index.html`
+5. Click "Trigger OTA Update"
+6. Verify the success message appears ("OTA command sent successfully...")
+7. Wait for the device to reboot and reconnect
+8. Check that the device's state via backend returns the new version (if implemented)
 
 ### Test 4: Error Handling
 
-1. Select a non-firmware file (e.g., a `.txt` file renamed to `.bin`)
-2. Upload it — the device should reject it and show an error
-3. Verify the device continues running with the old firmware
+1. Place an invalid firmware file in `firmware-service/firmware/latest.bin`
+2. Click "Trigger OTA Update" in the HTML client
+3. The device will attempt to download and flash it, but should reject it as invalid
+4. Verify the device reboots and continues running with the old firmware
 
 ### Test 5: Controls Lockout
 
-1. Select a `.bin` file and click Upload
-2. During upload, verify all LED buttons and Factory Reset are disabled
-3. After completion (success or failure), verify controls are re-enabled
+1. Click "Trigger OTA Update"
+2. Verify all LED buttons and Factory Reset are disabled briefly while the command is sent
+3. After completion (success or failure of the backend request), verify controls are re-enabled
 
 ### Test 6: MQTT Fallback
 

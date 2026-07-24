@@ -40,7 +40,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>ESP8266 LED Controller</title>
-    <style>
+  <style>
     /* ── Reset & Base ─────────────────────────────── */
     *,
     *::before,
@@ -474,11 +474,11 @@
       border-radius: 50%;
     }
 
-    input:checked + .slider {
+    input:checked+.slider {
       background: linear-gradient(135deg, #00b894, #00cec9);
     }
 
-    input:checked + .slider:before {
+    input:checked+.slider:before {
       transform: translateX(24px);
     }
 
@@ -537,7 +537,7 @@
     <div style="height: 1px; background: rgba(255,255,255,0.1); margin: 24px 0;"></div>
 
     <!-- WebSocket Toggle -->
-    
+
 
     <button class="btn btn-reset" id="btnReset" onclick="factoryReset()">
       ⚠️ Factory Reset Device
@@ -568,7 +568,7 @@
     // ║              CONFIGURATION                               ║
     // ╚══════════════════════════════════════════════════════════╝
 
-    const BACKEND_URL = "http://localhost:3000";
+    const BACKEND_URL = "http://localhost:3000"; // Backend services are deployed on localhost, just like this client.
     const DEVICE_ID = "1234567890123456";
     const POLLING_INTERVAL = 2000; // Poll backend every 2 seconds
 
@@ -637,11 +637,11 @@
         if (response.ok) {
           const data = await response.json();
           updateConnectionStatus(true);
-          
+
           if (data.led) {
             updateLEDDisplay(data.led);
           }
-          
+
           // Optionally display device online status if provided by backend
           // Assuming backend might update version in state if available
         } else {
@@ -657,15 +657,15 @@
     // Sends LED command to backend
     async function sendCommand(command) {
       if (!backendConnected) return;
-      
+
       const endpoint = command === 'LED_ON' ? 'on' : 'off';
       console.log(`[HTTP] Sending command: ${command}`);
-      
+
       try {
         const response = await fetch(`${BACKEND_URL}/devices/${DEVICE_ID}/led/${endpoint}`, {
           method: 'POST'
         });
-        
+
         if (!response.ok) {
           console.error('[HTTP] Command failed:', response.status);
         }
@@ -679,13 +679,13 @@
       if (!confirm("Are you sure? This will erase WiFi credentials on the device.")) {
         return;
       }
-      
+
       console.log('[HTTP] Requesting factory reset via backend...');
       try {
         const response = await fetch(`${BACKEND_URL}/devices/${DEVICE_ID}/factory-reset`, {
           method: 'POST'
         });
-        
+
         if (response.ok) {
           alert("Factory reset command sent via backend.");
         } else {
@@ -705,7 +705,7 @@
       }
 
       console.log('[OTA] Triggering OTA update via backend...');
-      
+
       otaStatus.textContent = 'Triggering OTA...';
       otaStatus.className = 'ota-status info';
       otaStatus.classList.remove('hidden');
@@ -717,7 +717,7 @@
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ version: '1.1.0' })
         });
-        
+
         if (response.ok) {
           otaStatus.textContent = '✓ OTA command sent successfully. Device is updating...';
           otaStatus.className = 'ota-status success';
@@ -730,7 +730,7 @@
         otaStatus.textContent = '✗ Network error. Could not reach the backend.';
         otaStatus.className = 'ota-status error';
       }
-      
+
       setTimeout(() => updateButtonState(backendConnected), 3000);
     }
 
@@ -749,7 +749,7 @@
         'reconnecting': 'reconnecting'
       };
       wsConnectionStatusEl.className = 'connection-status ' + (classMap[status] || 'disconnected');
-      
+
       switch (status) {
         case 'connected':
           wsConnectionTextEl.textContent = 'WS: Connected';
@@ -768,12 +768,12 @@
 
     function connectWS() {
       if (socket) socket.close();
-      
+
       console.log(`[WS] Connecting to ${WS_URL}...`);
       updateWSConnectionStatus('reconnecting');
-      
+
       socket = new WebSocket(WS_URL);
-      
+
       socket.onopen = function () {
         console.log('[WS] Connected!');
         updateWSConnectionStatus('connected');
@@ -782,7 +782,7 @@
           wsReconnectTimer = null;
         }
       };
-      
+
       socket.onmessage = function (event) {
         console.log('[WS] Received:', event.data);
         if (event.data.startsWith('LED_STATE:')) {
@@ -790,19 +790,19 @@
           updateLEDDisplay(state);
         }
       };
-      
+
       socket.onclose = function () {
         console.log('[WS] Connection closed');
         updateWSConnectionStatus('disconnected');
         scheduleWSReconnect();
       };
-      
+
       socket.onerror = function (error) {
         console.error('[WS] Error:', error);
         updateWSConnectionStatus('disconnected');
       };
     }
-    
+
     function scheduleWSReconnect() {
       if (wsReconnectTimer) return;
       console.log(`[WS] Reconnecting in ${WS_RECONNECT_INTERVAL / 1000}s...`);
@@ -819,10 +819,10 @@
     function init() {
       updateConnectionStatus(false);
       updateWSConnectionStatus('disconnected');
-      
+
       fetchState(); // Initial fetch
       pollingTimer = setInterval(fetchState, POLLING_INTERVAL);
-      
+
       connectWS(); // Start local real-time connection
     }
 

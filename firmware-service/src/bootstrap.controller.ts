@@ -1,5 +1,5 @@
 import { Controller, Get, Param, Req } from '@nestjs/common';
-import { Request } from 'express';
+import type { Request } from 'express';
 
 @Controller('devices')
 export class BootstrapController {
@@ -11,10 +11,11 @@ export class BootstrapController {
     return {
       deviceId: deviceId,
       mqtt: {
-        host: 'broker.hivemq.com',
-        port: 1883,
-        username: '', // Public broker doesn't need auth, but we keep the structure
-        password: '',
+        protocol: process.env.MQTT_PROTOCOL || 'mqtt',
+        host: process.env.MQTT_HOST || 'broker.hivemq.com',
+        port: parseInt(process.env.MQTT_PORT || '1883', 10),
+        username: process.env.MQTT_USERNAME || '',
+        password: process.env.MQTT_PASSWORD || '',
       },
       firmware: {
         latestVersion: '1.1.0',

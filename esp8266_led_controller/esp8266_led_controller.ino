@@ -135,7 +135,7 @@ const char* FIRMWARE_VERSION = "1.0.0";   // Bump this on each release
 const char* AP_SSID      = "ESP8266-Setup";
 const char* AP_PASSWORD  = "12345678";
 const char* MDNS_HOSTNAME = "iot-led";    // Advertised as iot-led.local
-const char* BACKEND_SERVER_IP = "192.168.1.100"; // IMPORTANT: Change this to your backend machine's IP
+const char* BACKEND_SERVER_IP = "192.168.18.91"; // IMPORTANT: Change this to your backend machine's IP
 const uint16_t BACKEND_SERVER_PORT = 8080;
 
 #define LED_PIN          LED_BUILTIN  // GPIO 2 on NodeMCU
@@ -564,6 +564,9 @@ void handleMQTTMessage(char* topic, byte* payload, unsigned int length) {
     message += (char)payload[i];
   }
   
+  Serial.println("[MQTT] Received on topic: " + String(topic));
+  Serial.println("[MQTT] Payload: " + message);
+  
   if (String(topic) == mqttCommandTopic) {
     if (!otaInProgress) {
       processLedCommand(message, "MQTT");
@@ -610,13 +613,17 @@ void connectToMQTT() {
   
   if (!mqttClient.connected()) {
     Serial.println("[MQTT] Connecting to MQTT...");
+    mqttClient.setBufferSize(512); // Increase buffer for larger MQTT messages
     mqttClient.setServer(mqttHost.c_str(), mqttPort);
     
     if (mqttClient.connect(deviceId.c_str(), mqttUser.c_str(), mqttPassword.c_str())) {
       Serial.println("[MQTT] Connected.");
-      mqttClient.subscribe(mqttCommandTopic.c_str());
-      mqttClient.subscribe(mqttUpdateTopic.c_str());
-      Serial.println("[MQTT] Subscribed to commands and updates.");
+      bool subCmd = mqttClient.subscribe(mqttCommandTopic.c_str(), 1);
+      bool subUpd = mqttClient.subscribe(mqttUpdateTopic.c_str(), 1);
+      Serial.println("[MQTT] Subscribe command topic: " + String(subCmd ? "OK" : "FAILED"));
+      Serial.println("[MQTT] Subscribe update topic:  " + String(subUpd ? "OK" : "FAILED"));
+      Serial.println("[MQTT] Command topic: " + mqttCommandTopic);
+      Serial.println("[MQTT] Update topic:  " + mqttUpdateTopic);
       publishLedState();
     } else {
       Serial.print("[MQTT] Failed, rc=");
@@ -751,44 +758,60 @@ bool downloadBootstrap() {
   Serial.println("  Requesting Bootstrap Configuration");
   Serial.println("========================================");
   
-  HTTPClient http;
   String url = "http://" + String(BACKEND_SERVER_IP) + ":" + String(BACKEND_SERVER_PORT) + "/devices/" + deviceId + "/bootstrap";
   Serial.println("  URL: " + url);
   
-  http.begin(wifiClientHttp, url);
-  int httpCode = http.GET();
+  // Give the WiFi stack a moment to fully stabilize
+  delay(1000);
   
-  if (httpCode == HTTP_CODE_OK) {
-    String payload = http.getString();
-    Serial.println("  Response:");
-    Serial.println(payload);
+  const int maxRetries = 5;
+  for (int attempt = 1; attempt <= maxRetries; attempt++) {
+    Serial.printf("  Attempt %d of %d...\n", attempt, maxRetries);
     
-    // Parse JSON
-    JsonDocument doc;
-    DeserializationError error = deserializeJson(doc, payload);
+    HTTPClient http;
+    http.begin(wifiClientHttp, url);
+    http.setTimeout(10000); // 10 second timeout
+    int httpCode = http.GET();
     
-    if (error) {
-      Serial.print(F("  deserializeJson() failed: "));
-      Serial.println(error.f_str());
+    if (httpCode == HTTP_CODE_OK) {
+      String payload = http.getString();
+      Serial.println("  Response:");
+      Serial.println(payload);
+      
+      // Parse JSON
+      JsonDocument doc;
+      DeserializationError error = deserializeJson(doc, payload);
+      
+      if (error) {
+        Serial.print(F("  deserializeJson() failed: "));
+        Serial.println(error.f_str());
+        http.end();
+        return false;
+      }
+      
+      mqttHost = doc["mqtt"]["host"].as<String>();
+      mqttPort = doc["mqtt"]["port"] | 1883;
+      mqttUser = doc["mqtt"]["username"].as<String>();
+      mqttPassword = doc["mqtt"]["password"].as<String>();
+      
+      firmwareDownloadUrl = doc["firmware"]["downloadUrl"].as<String>();
+      
+      Serial.println("  Bootstrap successful.");
       http.end();
-      return false;
+      return true;
+    } else {
+      Serial.printf("  Failed, HTTP code: %d\n", httpCode);
+      http.end();
+      
+      if (attempt < maxRetries) {
+        Serial.printf("  Retrying in %d seconds...\n", attempt * 2);
+        delay(attempt * 2000); // Exponential backoff: 2s, 4s, 6s, 8s
+      }
     }
-    
-    mqttHost = doc["mqtt"]["host"].as<String>();
-    mqttPort = doc["mqtt"]["port"] | 1883;
-    mqttUser = doc["mqtt"]["username"].as<String>();
-    mqttPassword = doc["mqtt"]["password"].as<String>();
-    
-    firmwareDownloadUrl = doc["firmware"]["downloadUrl"].as<String>();
-    
-    Serial.println("  Bootstrap successful.");
-    http.end();
-    return true;
-  } else {
-    Serial.printf("  Failed, HTTP code: %d\n", httpCode);
-    http.end();
-    return false;
   }
+  
+  Serial.println("  Bootstrap failed after all retries.");
+  return false;
 }
 
 void startHTTPServer() {

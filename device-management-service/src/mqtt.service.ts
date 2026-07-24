@@ -5,9 +5,12 @@ import { DeviceStateService } from './device-state.service';
 @Injectable()
 export class MqttService implements OnModuleInit {
   private client: mqtt.MqttClient;
-  private readonly brokerUrl = 'mqtts://6f47e0c2d52b468b8260eab7dae9544a.s1.eu.hivemq.cloud:8883';
-  private readonly username = 'HIVEMQ_TEST_USER'; // Adjust to your HiveMQ credentials
-  private readonly password = '12345678';         // Adjust to your HiveMQ credentials
+  private readonly brokerProtocol = process.env.MQTT_PROTOCOL || 'mqtt';
+  private readonly brokerHost = process.env.MQTT_HOST || 'broker.hivemq.com';
+  private readonly brokerPort = process.env.MQTT_PORT || '1883';
+  private readonly brokerUrl = `${this.brokerProtocol}://${this.brokerHost}:${this.brokerPort}`;
+  private readonly username = process.env.MQTT_USERNAME || ''; 
+  private readonly password = process.env.MQTT_PASSWORD || ''; 
 
   constructor(private stateService: DeviceStateService) {}
 

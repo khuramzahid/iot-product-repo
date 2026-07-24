@@ -20,20 +20,18 @@
 #    2. Installs ESP8266 board core (if not already installed)
 #    3. Installs the WebSockets library (if not already installed)
 #    4. Compiles the sketch for NodeMCU v2 (ESP-12E)
-#    5. Copies the .bin file to ./build/ directory
+#    5. Outputs compiled artifacts to ./build/ directory
 #
 #  AFTER BUILDING:
-#    The firmware binary will be at:
-#      build/esp8266_led_controller.ino.bin
+#    The firmware binary will be copied to:
+#      firmware-service/firmware/latest.bin
 #
 #    To upload via OTA:
-#      1. Open client/index.html in your browser
-#      2. Scroll to "Firmware Update" section
-#      3. Click "Choose Firmware (.bin)"
-#      4. Select the .bin file from the build/ directory
-#      5. Click "Upload Firmware"
-#      6. Wait for the progress bar to complete
-#      7. The device will reboot automatically
+#      1. Start the backend services (docker-compose up)
+#      2. Open client/index.html in your browser
+#      3. Scroll to "Firmware Update" section
+#      4. Click "Trigger OTA Update"
+#      5. The device will download the firmware and reboot automatically
 #
 #  TO UPLOAD VIA USB (first time only):
 #    ./build.sh --upload          # Compile and upload via USB
@@ -188,15 +186,20 @@ fi
 
 # ── Step 5: Report Results ───────────────────────────────────
 BIN_FILE="${BUILD_DIR}/esp8266_led_controller.ino.bin"
+FIRMWARE_DIR="${SKETCH_DIR}/../firmware-service/firmware"
+LATEST_BIN="${FIRMWARE_DIR}/latest.bin"
 
 if [ -f "${BIN_FILE}" ]; then
-  BIN_SIZE=$(stat -c%s "${BIN_FILE}" 2>/dev/null || stat -f%z "${BIN_FILE}" 2>/dev/null)
+  mkdir -p "${FIRMWARE_DIR}"
+  cp "${BIN_FILE}" "${LATEST_BIN}"
+
+  BIN_SIZE=$(stat -c%s "${LATEST_BIN}" 2>/dev/null || stat -f%z "${LATEST_BIN}" 2>/dev/null)
   BIN_SIZE_KB=$((BIN_SIZE / 1024))
 
   echo "════════════════════════════════════════"
   print_ok "Compilation successful!"
   echo ""
-  echo "  Binary:  ${BIN_FILE}"
+  echo "  Binary:  ${LATEST_BIN}"
   echo "  Size:    ${BIN_SIZE_KB} KB (${BIN_SIZE} bytes)"
   echo ""
 
@@ -219,9 +222,9 @@ if [ -f "${BIN_FILE}" ]; then
     fi
   else
     echo "  For OTA upload:"
-    echo "    1. Open client/index.html in your browser"
-    echo "    2. Select this .bin file in the Firmware Update section"
-    echo "    3. Click 'Upload Firmware'"
+    echo "    1. Start the backend services (docker-compose up)"
+    echo "    2. Open client/index.html in your browser"
+    echo "    3. Click 'Trigger OTA Update'"
     echo ""
     echo "  For USB upload (first time):"
     echo "    ./build.sh --upload"
