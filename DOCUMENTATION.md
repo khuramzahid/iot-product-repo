@@ -1,286 +1,133 @@
-# ESP8266 LED Controller — Documentation
+# ESP8266 IoT Platform — Documentation
 
 ## Project Overview
 
-This project implements a Wi-Fi-connected LED controller using the ESP8266 (NodeMCU) microcontroller. It features captive portal Wi-Fi provisioning, real-time WebSocket LED control, MQTT fallback communication, mDNS device discovery, factory reset, and OTA firmware updates.
+This project implements a multi-user, scalable Wi-Fi-connected IoT platform using the ESP8266 (NodeMCU) microcontroller. It features device provisioning, JWT authentication, device claiming, captive portal Wi-Fi configuration, real-time WebSocket state synchronization, and MQTT backend communication.
 
 ---
 
-## Microservice Backend Architecture
+## Multi-User Platform Architecture
 
 ### What is the new Architecture?
 
-In previous iterations, the HTML client communicated directly with the ESP8266 via WebSockets, and used MQTT as a fallback.
-This iteration introduces a **Microservice Backend Architecture**, which acts as a bridge between the frontend HTML client and the ESP8266 device.
+In Iteration 8, the project transformed from a single-device demo into a full multi-user IoT platform. 
+The HTML client no longer communicates directly with the MQTT broker or the device. Instead, it uses HTTP REST APIs and a WebSocket Gateway provided by the **Device Management Service**.
 
-The HTML client no longer communicates directly with the MQTT broker or the device. Instead, it uses HTTP REST APIs to communicate with the **Device Management Service**, which then publishes commands to the MQTT broker (HiveMQ). 
-The ESP8266 subscribes to the MQTT broker to receive these commands.
+### Key Changes in Iteration 8
 
-Additionally, a **Firmware Service** has been introduced to manage device provisioning and OTA updates. The ESP8266 calls this service on boot to securely fetch its MQTT credentials, removing the need to hardcode them.
-
-### Advantages of Microservices
-- **Security:** Browsers no longer need to know the MQTT broker credentials.
-- **Scalability:** The backend can manage thousands of devices efficiently.
-- **Flexibility:** Prepares the foundation for future React Native apps or other integrations to control devices via standard REST APIs.
-- **Centralized Updates:** The Firmware Service can centrally distribute firmware binaries to all devices.
+1. **Backend-Managed Provisioning:** Device IDs are no longer hard-coded in the firmware. When an ESP8266 boots for the first time, it requests a unique Device ID from the **Firmware Service** and permanently stores it in EEPROM.
+2. **User Authentication:** The HTML client requires users to create an account and log in using JWT (JSON Web Tokens).
+3. **Device Claiming:** A provisioned device belongs to the "manufacturer" until a registered user claims it using its Device ID. Once claimed, only that user can control it.
+4. **WebSocket Push Architecture:** The HTML client no longer polls the backend for state updates. The Device Management Service pushes state changes in real-time over an authenticated WebSocket connection.
 
 ### Architecture Diagram
 
 ```text
-                     HTML Client
+                     HTML Client (SPA)
                           │
-                     HTTP REST
+               REST + WebSocket (JWT)
                           │
                           ▼
-             Device Management Service
+             Device Management Service (PostgreSQL)
                           │
-                   MQTT Publish
+                   MQTT Publish/Subscribe
                           │
                           ▼
                     HiveMQ Broker
                           ▲
                           │
-                 MQTT Subscribe
+                     MQTT Client
                           │
-                     ESP8266 Device
+                       ESP8266
                           │
-                    HTTP GET
+                     HTTP Bootstrap & Provision
                           │
                           ▼
-                 Firmware Service
-```
-
-### Topic Hierarchy
-
-The device derives its unique ID from its Wi-Fi MAC address (e.g., `esp8266_AABBCCDDEEFF`), though for testing we use a hardcoded device ID.
-
-- **Command Topic:** `iot/<device-id>/command` (ESP8266 subscribes, Backend publishes)
-- **State Topic:** `iot/<device-id>/state` (ESP8266 publishes, Backend subscribes)
-- **Update Topic:** `iot/<device-id>/update` (ESP8266 subscribes, Backend publishes)
-
----
-
-## OTA (Over-the-Air) Firmware Updates
-
-### What Are OTA Updates?
-
-OTA (Over-the-Air) firmware updates allow you to upload new firmware to the ESP8266 over the local Wi-Fi network, without connecting it to your computer via USB cable.
-
-Instead of the traditional workflow (connect USB → compile → upload), OTA lets you:
-1. Compile the firmware on your computer
-2. Open the HTML client in your browser
-3. Select the compiled `.bin` file
-4. Upload it wirelessly to the device
-
-### Advantages Over USB Programming
-
-| Feature | USB Upload | OTA Upload |
-|---|---|---|
-| Physical access to device | Required | Not required |
-| USB cable | Required | Not required |
-| Device can be in enclosure | No (need USB port access) | Yes |
-| Update multiple devices | One at a time, manually | From any browser on the network |
-| First-time setup | ✓ Required for initial flash | Cannot be used for first flash |
-
-> **Note:** The very first firmware upload must be done via USB. After that, all subsequent updates can be done via OTA.
-
----
-
-## How to Generate the Firmware Binary
-
-### Option A: Using the Build Script (Recommended)
-
-The project includes a `build.sh` script that automates compilation using `arduino-cli`.
-
-#### Prerequisites
-
-Install `arduino-cli` (one-time):
-
-```bash
-curl -fsSL https://raw.githubusercontent.com/arduino/arduino-cli/master/install.sh | sh
-sudo mv bin/arduino-cli /usr/local/bin/
-```
-
-#### Build the Firmware
-
-```bash
-cd esp8266_led_controller/
-chmod +x build.sh    # Make executable (one-time)
-./build.sh           # Compile and export .bin
-```
-
-The script will:
-1. Install the ESP8266 board core (if needed)
-2. Install the WebSockets library (if needed)
-3. Compile the sketch
-4. Output the `.bin` file to `build/`
-
-The compiled binary will be at:
-```
-build/esp8266_led_controller.ino.bin
-```
-
-#### First-Time USB Upload
-
-For the initial flash (before OTA is available):
-
-```bash
-./build.sh --upload                          # Auto-detect port
-./build.sh --upload --port /dev/ttyUSB0      # Specific port
-```
-
-### Option B: Using the Arduino IDE
-
-1. Open `esp8266_led_controller.ino` in the Arduino IDE
-2. Go to **Tools → Board** and select **NodeMCU 1.0 (ESP-12E Module)**
-3. Go to **Sketch → Export Compiled Binary**
-4. The `.bin` file will appear in the sketch folder
-
----
-
-## How to Upload Firmware via OTA
-
-### Step-by-Step
-
-1. **Build the firmware** using `./build.sh` or Arduino IDE.
-2. **Move** the compiled `.bin` file to `firmware-service/firmware/latest.bin`.
-3. **Open** `client/index.html` in your web browser.
-4. **Click "Trigger OTA Update"**
-5. The Device Management Service will publish an OTA command via MQTT to the device.
-6. The ESP8266 will download the new firmware from the Firmware Service and reboot automatically.
-
-### What Happens During OTA
-
-```
-Browser               Device Management Service           ESP8266                  Firmware Service
-   │                              │                          │                            │
-   │  POST /devices/.../ota       │                          │                            │
-   │─────────────────────────────►│                          │                            │
-   │                              │  MQTT Publish            │                            │
-   │                              │─────────────────────────►│                            │
-   │  200 OK                      │                          │                            │
-   │◄─────────────────────────────│                          │  GET /firmware/latest.bin  │
-   │                              │                          │───────────────────────────►│
-   │                              │                          │  Download & Flash          │
-   │                              │                          │◄───────────────────────────│
-   │                              │                          │  Reboot                    │
+                 Firmware Service (PostgreSQL)
 ```
 
 ---
 
-## API Endpoints (Device Management Service)
+## Lifecycle of a Device
 
-### GET /devices/:deviceId/state
-Returns the current known state of the device.
+### 1. Manufacturing (Provisioning)
+When the ESP8266 is flashed and boots for the first time, it has no Device ID. It connects to Wi-Fi (via captive portal if necessary) and makes an HTTP POST to `Firmware Service -> /devices/provision`. The backend allocates a unique ID (e.g., `DEVICE-000381`) from its PostgreSQL database pool and returns it. The device saves this to EEPROM. It is now "provisioned".
 
-### POST /devices/:deviceId/led/on
-Turns the LED on by publishing `LED_ON` to the device's command topic.
+### 2. Customer Setup (Captive Portal)
+The customer powers on the device. It broadcasts an access point (AP). The user connects, selects their home Wi-Fi, and enters the password. Upon success, the captive portal displays a "Success" screen showing the **Device ID**.
 
-### POST /devices/:deviceId/led/off
-Turns the LED off by publishing `LED_OFF`.
+### 3. Claiming (Ownership)
+The customer logs into the HTML Client (Device Management Service). They click "Claim Device" and enter the Device ID. The backend verifies the device exists in its database and hasn't been claimed yet. It then associates the device with the user's account in the PostgreSQL database.
 
-### POST /devices/:deviceId/ota
-Triggers an OTA update.
-
-### POST /devices/:deviceId/factory-reset
-Triggers a factory reset on the device.
+### 4. Operation
+The device uses its Device ID to subscribe to MQTT topics (`iot/DEVICE-000381/command`). When the user clicks "Turn On" in the HTML client, a REST request is sent to the Device Management Service, which verifies ownership and publishes `LED_ON` to MQTT.
 
 ---
 
-## Required Libraries
+## Why Polling Was Removed
 
-| Library | Source | Install Method |
-|---|---|---|
-| ESP8266WiFi | Built-in with ESP8266 board package | Automatic |
-| ESP8266WebServer | Built-in with ESP8266 board package | Automatic |
-| ESP8266mDNS | Built-in with ESP8266 board package | Automatic |
-| EEPROM | Built-in with ESP8266 board package | Automatic |
-| DNSServer | Built-in with ESP8266 board package | Automatic |
-| Updater | Built-in with ESP8266 board package | Automatic |
-| WebSockets | By Markus Sattler | Arduino Library Manager or `arduino-cli lib install "WebSockets"` |
-| PubSubClient | By Nick O'Leary | Arduino Library Manager or `arduino-cli lib install "PubSubClient"` |
-| Paho MQTT | Eclipse Foundation | Included in `index.html` via CDN |
+Previously, the HTML client used `setInterval` to send an HTTP GET request to `/devices/:id/state` every 2 seconds. This was inefficient and didn't scale well.
 
----
+**The New WebSocket Approach:**
+1. The Device Management Service subscribes to all MQTT state topics (`iot/+/state`).
+2. When the ESP8266 publishes a state change to MQTT, the backend receives it and updates PostgreSQL.
+3. The backend identifies which user owns the device.
+4. The backend pushes a targeted JSON message via its WebSocket Gateway to that specific user's open browser connection.
+5. The HTML client instantly updates the UI.
 
-## Testing Instructions
-
-### Prerequisites
-
-- ESP8266 (NodeMCU) board with firmware already flashed via USB
-- Computer on the same Wi-Fi network as the ESP8266
-- A web browser (Chrome, Firefox, Safari, Edge)
-
-### Test 1: Verify Device Info Endpoint
-
-1. Open a browser and navigate to `http://iot-led.local/device-info`
-2. You should see JSON with `deviceName`, `firmwareVersion`, and `hostname`
-
-### Test 2: Verify HTML Client Displays Version
-
-1. Open `client/index.html`
-2. Wait for WebSocket to connect (green "Connected" badge)
-3. The "Firmware Update" section should show the current version
-
-### Test 3: OTA Upload
-
-1. Modify `FIRMWARE_VERSION` in the `.ino` file (e.g., change to `"1.0.1"`)
-2. Run `./build.sh` to generate a new `.bin`
-3. Move the `.bin` to `firmware-service/firmware/latest.bin`
-4. Open `client/index.html`
-5. Click "Trigger OTA Update"
-6. Verify the success message appears ("OTA command sent successfully...")
-7. Wait for the device to reboot and reconnect
-8. Check that the device's state via backend returns the new version (if implemented)
-
-### Test 4: Error Handling
-
-1. Place an invalid firmware file in `firmware-service/firmware/latest.bin`
-2. Click "Trigger OTA Update" in the HTML client
-3. The device will attempt to download and flash it, but should reject it as invalid
-4. Verify the device reboots and continues running with the old firmware
-
-### Test 5: Controls Lockout
-
-1. Click "Trigger OTA Update"
-2. Verify all LED buttons and Factory Reset are disabled briefly while the command is sent
-3. After completion (success or failure of the backend request), verify controls are re-enabled
-
-### Test 6: MQTT Fallback
-
-1. Connect to the device via the HTML client. Verify both "WS" and "MQTT" show as "Connected".
-2. Turn the LED ON/OFF and verify it works.
-3. Simulate a WebSocket failure (e.g., by changing the `WS_URL` in the browser console, or disconnecting the device from mDNS).
-4. Verify the WS connection shows "Disconnected" or "Reconnecting...".
-5. Click the ON/OFF buttons — they should still work, sending commands via MQTT!
-6. Check the Serial Monitor; it should indicate: `[COMMAND] Received LED_ON via MQTT`.
-
-### Test 7: Existing Functionality
-
-After OTA and MQTT integration, verify all previous features still work:
-- LED ON/OFF via WebSocket
-- Real-time state sync across multiple browser windows via both transports
-- Factory Reset
-- mDNS hostname resolution
+This provides instant feedback without wasting network bandwidth on continuous polling.
 
 ---
 
-## Troubleshooting
+## Separation of Responsibilities
 
-| Problem | Solution |
-|---|---|
-| `arduino-cli` not found | Install it: `curl -fsSL https://raw.githubusercontent.com/arduino/arduino-cli/master/install.sh \| sh` |
-| Build fails: board not found | Run `arduino-cli core install esp8266:esp8266` |
-| OTA upload fails: "Not enough flash space" | Your firmware may be too large for the flash partition |
-| Progress bar stuck at 0% | Check that the device is reachable at `iot-led.local` |
-| Device doesn't reboot after upload | Check Serial Monitor for error messages |
-| Version doesn't update after OTA | Verify you changed `FIRMWARE_VERSION` before building |
-| mDNS doesn't resolve | Try using the IP address directly, or install Bonjour (Windows) |
+### Firmware Service (Port 8080)
+- **Database:** `firmware_db` (PostgreSQL)
+- **Roles:**
+  - Allocating unique Device IDs from a predefined pool.
+  - Providing the Bootstrap configuration (MQTT broker details).
+  - Serving OTA firmware binaries (`/firmware/latest.bin`).
+- **Does NOT know about:** Users, claiming, MQTT, WebSockets.
+
+### Device Management Service (Port 3000)
+- **Database:** `device_management_db` (PostgreSQL)
+- **Roles:**
+  - User registration and JWT authentication.
+  - Device ownership mapping (Claiming).
+  - Bridging REST commands to MQTT.
+  - Bridging MQTT state updates to WebSockets.
+- **Does NOT know about:** Provisioning pools, firmware binaries.
 
 ---
 
-## Firmware Version History
+## Database Schema (PostgreSQL)
 
-| Version | Iteration | Description |
-|---|---|---|
-| 1.0.0 | 5 | OTA firmware updates, device info endpoint, build script |
+### Device Management DB
+- `users`: id, email, password_hash, created_at
+- `devices`: id, device_id, allocated, claimed, claimed_by, firmware_version, hostname, online, last_seen, led_state
+
+### Firmware DB
+- `device_id_pool`: id, device_id, allocated, allocated_at
+
+---
+
+## API Endpoints
+
+### Auth (Device Management Service)
+- `POST /auth/register`: Create a new account.
+- `POST /auth/login`: Authenticate and receive a JWT.
+- `GET /auth/profile`: Get the authenticated user's profile.
+
+### Devices (Device Management Service)
+- `POST /devices/claim`: Claim a provisioned device using its ID.
+- `GET /devices/my-devices`: List all devices owned by the user.
+- `GET /devices/:deviceId/state`: Get current state.
+- `POST /devices/:deviceId/led/on`: Send ON command.
+- `POST /devices/:deviceId/led/off`: Send OFF command.
+- `POST /devices/:deviceId/ota`: Trigger OTA update.
+- `POST /devices/:deviceId/factory-reset`: Trigger factory reset.
+
+### Firmware (Firmware Service)
+- `POST /devices/provision`: Allocate a new Device ID.
+- `GET /devices/:deviceId/bootstrap`: Get MQTT credentials.
+- `GET /firmware/latest.bin`: Download OTA binary.

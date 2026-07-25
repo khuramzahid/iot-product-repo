@@ -1,6 +1,7 @@
 import { Injectable, OnModuleInit } from '@nestjs/common';
 import * as mqtt from 'mqtt';
 import { DeviceStateService } from './device-state.service';
+import { WsGateway } from './ws.gateway';
 
 @Injectable()
 export class MqttService implements OnModuleInit {
@@ -12,7 +13,10 @@ export class MqttService implements OnModuleInit {
   private readonly username = process.env.MQTT_USERNAME || ''; 
   private readonly password = process.env.MQTT_PASSWORD || ''; 
 
-  constructor(private stateService: DeviceStateService) {}
+  constructor(
+    private stateService: DeviceStateService,
+    private wsGateway: WsGateway,
+  ) {}
 
   onModuleInit() {
     this.connect();
@@ -38,7 +42,7 @@ export class MqttService implements OnModuleInit {
       });
     });
 
-    this.client.on('message', (topic, message) => {
+    this.client.on('message', async (topic, message) => {
       // topic format: iot/deviceId/state
       const parts = topic.split('/');
       if (parts.length === 3 && parts[2] === 'state') {
@@ -46,12 +50,27 @@ export class MqttService implements OnModuleInit {
         const payload = message.toString();
         // payload is expected to be ON or OFF, but we store it
         const ledState = payload === 'ON' ? 'ON' : 'OFF';
-        this.stateService.updateState(deviceId, {
+
+        const stateUpdate = {
           led: ledState,
           online: true,
           lastSeen: new Date().toISOString(),
-        });
+        };
+
+        // Update state in database
+        await this.stateService.updateState(deviceId, stateUpdate);
         console.log(`[MQTT] State update for ${deviceId}: ${ledState}`);
+
+        // Push to WebSocket — find device owner and send update
+        const ownerId = await this.stateService.getDeviceOwner(deviceId);
+        if (ownerId) {
+          this.wsGateway.pushToUser(ownerId, {
+            type: 'state_update',
+            deviceId,
+            data: stateUpdate,
+          });
+          console.log(`[MQTT→WS] Pushed state update to user ${ownerId}`);
+        }
       }
     });
 

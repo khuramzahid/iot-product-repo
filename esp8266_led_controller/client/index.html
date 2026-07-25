@@ -1,833 +1,809 @@
 <!DOCTYPE html>
 <html lang="en">
-<!--
-  ============================================================
-   ESP8266 LED Controller — Iteration 5
-   External WebSocket Client with OTA Firmware Updates
-  ============================================================
-
-   This file runs in your browser (on your computer/phone).
-   It connects to the ESP8266 via WebSocket using the mDNS
-   hostname "iot-led.local" — no IP address needed!
-
-   How to use:
-     1. First, provision your ESP8266 using the captive portal
-        (connect to "ESP8266-Setup" AP and follow the instructions)
-     2. Open this file in one or more browser windows
-     3. The client auto-connects via iot-led.local (mDNS)
-     4. Click ON/OFF to control the LED in real time
-     5. Click "Factory Reset" to erase Wi-Fi credentials
-
-   How to upload firmware via OTA:
-     1. Build the firmware using ./build.sh or Arduino IDE export
-     2. Scroll to the "Firmware Update" section below
-     3. Click "Choose Firmware" and select the .bin file
-     4. Click "Upload Firmware"
-     5. The progress bar shows upload progress
-     6. After upload, the device reboots automatically
-     7. This client reconnects and shows the new version
-
-   What changed from Iteration 4:
-     • Added firmware version display (fetched from /device-info)
-     • Added OTA firmware upload section with progress bar
-     • Controls are locked during firmware upload
-     • Auto-reconnects after device reboots from OTA
-
-  ============================================================
--->
-
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>ESP8266 LED Controller</title>
+  <title>IoT Device Manager</title>
+  
+  <!-- Fonts -->
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Outfit:wght@300;400;500;600;700&display=swap" rel="stylesheet">
+  
+  <!-- Icons -->
+  <link href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css" rel="stylesheet">
+  
   <style>
-    /* ── Reset & Base ─────────────────────────────── */
-    *,
-    *::before,
-    *::after {
-      margin: 0;
-      padding: 0;
-      box-sizing: border-box;
+    :root {
+      --bg-dark: #0f111a;
+      --card-bg: rgba(255, 255, 255, 0.03);
+      --card-border: rgba(255, 255, 255, 0.08);
+      --primary: #6366f1;
+      --primary-hover: #4f46e5;
+      --success: #10b981;
+      --danger: #ef4444;
+      --warning: #f59e0b;
+      --text-main: #f8fafc;
+      --text-muted: #94a3b8;
     }
+
+    * { margin: 0; padding: 0; box-sizing: border-box; }
 
     body {
-      font-family: 'Segoe UI', system-ui, -apple-system, sans-serif;
+      font-family: 'Outfit', sans-serif;
+      background: var(--bg-dark);
+      color: var(--text-main);
       min-height: 100vh;
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      background: linear-gradient(135deg, #0f0c29, #302b63, #24243e);
-      color: #e0e0e0;
-      padding: 20px;
+      overflow-x: hidden;
+      background-image: 
+        radial-gradient(circle at 15% 50%, rgba(99, 102, 241, 0.08), transparent 25%),
+        radial-gradient(circle at 85% 30%, rgba(16, 185, 129, 0.08), transparent 25%);
     }
 
-    /* ── Card Container ───────────────────────────── */
-    .card {
-      background: rgba(255, 255, 255, 0.06);
-      backdrop-filter: blur(12px);
-      -webkit-backdrop-filter: blur(12px);
-      border: 1px solid rgba(255, 255, 255, 0.1);
+    /* Common */
+    .view { display: none; padding: 2rem; max-width: 1200px; margin: 0 auto; min-height: 100vh; }
+    .view.active { display: block; animation: fadeIn 0.4s ease; }
+    
+    @keyframes fadeIn {
+      from { opacity: 0; transform: translateY(10px); }
+      to { opacity: 1; transform: translateY(0); }
+    }
+
+    .glass-card {
+      background: var(--card-bg);
+      backdrop-filter: blur(16px);
+      -webkit-backdrop-filter: blur(16px);
+      border: 1px solid var(--card-border);
       border-radius: 24px;
-      padding: 40px 36px;
+      padding: 2rem;
+    }
+
+    .auth-container { max-width: 400px; margin: 4rem auto; }
+    
+    .auth-header { text-align: center; margin-bottom: 2rem; }
+    .auth-header i { font-size: 3rem; color: var(--primary); margin-bottom: 1rem; }
+    .auth-header h1 { font-size: 1.8rem; font-weight: 600; }
+    .auth-header p { color: var(--text-muted); margin-top: 0.5rem; }
+
+    .form-group { margin-bottom: 1.5rem; }
+    .form-group label { display: block; font-size: 0.875rem; color: var(--text-muted); margin-bottom: 0.5rem; font-weight: 500; }
+    .form-group input {
       width: 100%;
-      max-width: 380px;
-      text-align: center;
-      box-shadow: 0 8px 32px rgba(0, 0, 0, 0.4);
+      padding: 0.875rem 1rem;
+      background: rgba(0, 0, 0, 0.2);
+      border: 1px solid var(--card-border);
+      border-radius: 12px;
+      color: white;
+      font-family: inherit;
+      outline: none;
+      transition: all 0.2s;
     }
-
-    /* ── Title ─────────────────────────────────────── */
-    h1 {
-      font-size: 1.6rem;
-      font-weight: 700;
-      margin-bottom: 8px;
-      background: linear-gradient(90deg, #00d2ff, #7b2ff7);
-      -webkit-background-clip: text;
-      -webkit-text-fill-color: transparent;
-      background-clip: text;
-    }
-
-    .subtitle {
-      font-size: 0.85rem;
-      color: #888;
-      margin-bottom: 32px;
-    }
-
-    /* ── Connection Status Badge ──────────────────── */
-    .connection-status {
-      display: inline-flex;
-      align-items: center;
-      gap: 8px;
-      padding: 6px 16px;
-      border-radius: 20px;
-      font-size: 0.8rem;
-      font-weight: 600;
-      letter-spacing: 0.5px;
-      margin-bottom: 28px;
-      transition: all 0.3s ease;
-    }
-
-    .connection-status .dot {
-      width: 8px;
-      height: 8px;
-      border-radius: 50%;
-      transition: background 0.3s ease;
-    }
-
-    .connection-status.connected {
-      background: rgba(0, 184, 148, 0.15);
-      color: #00b894;
-    }
-
-    .connection-status.connected .dot {
-      background: #00b894;
-      box-shadow: 0 0 8px rgba(0, 184, 148, 0.6);
-    }
-
-    .connection-status.disconnected {
-      background: rgba(214, 48, 49, 0.15);
-      color: #e17055;
-    }
-
-    .connection-status.disconnected .dot {
-      background: #e17055;
-      box-shadow: 0 0 8px rgba(214, 48, 49, 0.6);
-    }
-
-    .connection-status.reconnecting {
-      background: rgba(253, 203, 110, 0.15);
-      color: #fdcb6e;
-    }
-
-    .connection-status.reconnecting .dot {
-      background: #fdcb6e;
-      box-shadow: 0 0 8px rgba(253, 203, 110, 0.6);
-      animation: pulse 1s ease-in-out infinite;
-    }
-
-    @keyframes pulse {
-
-      0%,
-      100% {
-        opacity: 1;
-      }
-
-      50% {
-        opacity: 0.3;
-      }
-    }
-
-    /* ── LED Status Indicator ─────────────────────── */
-    .status-container {
-      margin-bottom: 36px;
-    }
-
-    .led-icon {
-      width: 80px;
-      height: 80px;
-      border-radius: 50%;
-      margin: 0 auto 16px;
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      font-size: 2rem;
-      transition: all 0.4s ease;
-    }
-
-    .led-icon.on {
-      background: radial-gradient(circle, #ffd700, #ff8c00);
-      box-shadow: 0 0 30px rgba(255, 215, 0, 0.6),
-        0 0 60px rgba(255, 140, 0, 0.3);
-    }
-
-    .led-icon.off {
-      background: rgba(255, 255, 255, 0.08);
-      box-shadow: 0 0 10px rgba(255, 255, 255, 0.05);
-    }
-
-    .status-label {
-      font-size: 0.8rem;
-      text-transform: uppercase;
-      letter-spacing: 3px;
-      color: #aaa;
-      margin-bottom: 6px;
-    }
-
-    .status-value {
-      font-size: 1.4rem;
-      font-weight: 700;
-      letter-spacing: 1px;
-      transition: color 0.3s ease;
-    }
-
-    .status-value.on {
-      color: #ffd700;
-    }
-
-    .status-value.off {
-      color: #666;
-    }
-
-    /* ── Buttons ───────────────────────────────────── */
-    .buttons {
-      display: flex;
-      gap: 16px;
-    }
+    .form-group input:focus { border-color: var(--primary); box-shadow: 0 0 0 2px rgba(99, 102, 241, 0.2); }
 
     .btn {
-      flex: 1;
-      padding: 16px 12px;
+      width: 100%;
+      padding: 1rem;
       border: none;
-      border-radius: 16px;
-      font-size: 1rem;
+      border-radius: 12px;
+      background: var(--primary);
+      color: white;
       font-weight: 600;
+      font-size: 1rem;
       cursor: pointer;
-      color: #fff;
-      transition: transform 0.15s ease, box-shadow 0.25s ease, opacity 0.3s ease;
+      transition: all 0.2s;
+      font-family: inherit;
       display: flex;
       align-items: center;
       justify-content: center;
-      gap: 8px;
+      gap: 0.5rem;
     }
+    .btn:hover { background: var(--primary-hover); transform: translateY(-1px); }
+    .btn:active { transform: translateY(0); }
+    .btn:disabled { opacity: 0.7; cursor: not-allowed; }
+    
+    .btn.outline { background: transparent; border: 1px solid var(--card-border); }
+    .btn.outline:hover { background: rgba(255, 255, 255, 0.05); }
 
-    .btn:active {
-      transform: scale(0.95);
-    }
+    .btn.danger { background: rgba(239, 68, 68, 0.1); color: var(--danger); }
+    .btn.danger:hover { background: rgba(239, 68, 68, 0.2); }
 
-    .btn:disabled {
-      opacity: 0.4;
-      cursor: not-allowed;
-      transform: none;
-    }
+    .auth-links { text-align: center; margin-top: 1.5rem; font-size: 0.875rem; color: var(--text-muted); }
+    .auth-links a { color: var(--primary); text-decoration: none; font-weight: 500; cursor: pointer; }
+    .auth-links a:hover { text-decoration: underline; }
 
-    .btn-on {
-      background: linear-gradient(135deg, #00b894, #00cec9);
-      box-shadow: 0 4px 15px rgba(0, 184, 148, 0.4);
-    }
-
-    .btn-on:hover:not(:disabled) {
-      box-shadow: 0 6px 25px rgba(0, 184, 148, 0.6);
-    }
-
-    .btn-off {
-      background: linear-gradient(135deg, #e17055, #d63031);
-      box-shadow: 0 4px 15px rgba(214, 48, 49, 0.4);
-    }
-
-    .btn-off:hover:not(:disabled) {
-      box-shadow: 0 6px 25px rgba(214, 48, 49, 0.6);
-    }
-
-    .btn-reset {
-      background: linear-gradient(135deg, #b33939, #ff5252);
-      box-shadow: 0 4px 15px rgba(255, 82, 82, 0.4);
-      width: 100%;
-    }
-
-    .btn-reset:hover:not(:disabled) {
-      box-shadow: 0 6px 25px rgba(255, 82, 82, 0.6);
-    }
-
-    /* ── Footer ────────────────────────────────────── */
-    .footer {
-      margin-top: 28px;
-      font-size: 0.7rem;
-      color: #555;
-    }
-
-    /* ── Divider ───────────────────────────────────── */
-    .divider {
-      height: 1px;
-      background: rgba(255, 255, 255, 0.1);
-      margin: 24px 0;
-    }
-
-    /* ── Firmware Update Section ───────────────────── */
-    .section-title {
-      font-size: 0.8rem;
-      text-transform: uppercase;
-      letter-spacing: 2px;
-      color: #888;
-      margin-bottom: 16px;
-    }
-
-    .version-info {
+    /* Dashboard */
+    .dashboard-header {
       display: flex;
       justify-content: space-between;
       align-items: center;
-      padding: 10px 16px;
-      background: rgba(255, 255, 255, 0.04);
-      border-radius: 12px;
-      margin-bottom: 16px;
+      margin-bottom: 3rem;
+    }
+    .user-info { display: flex; align-items: center; gap: 1rem; }
+    .avatar {
+      width: 40px; height: 40px;
+      border-radius: 50%;
+      background: var(--primary);
+      display: flex; align-items: center; justify-content: center;
+      font-weight: 600;
+    }
+    .logout-btn { background: transparent; border: 1px solid var(--card-border); border-radius: 8px; padding: 0.5rem 1rem; color: var(--text-muted); cursor: pointer; font-family: inherit; }
+    .logout-btn:hover { background: rgba(255,255,255,0.05); color: white; }
+
+    .actions-bar { margin-bottom: 2rem; display: flex; justify-content: flex-end; }
+    .btn-claim { width: auto; padding: 0.75rem 1.5rem; }
+
+    .devices-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(320px, 1fr));
+      gap: 1.5rem;
     }
 
-    .version-label {
-      font-size: 0.8rem;
-      color: #888;
-    }
-
-    .version-value {
-      font-size: 0.95rem;
-      font-weight: 700;
-      color: #00d2ff;
-      font-family: 'Courier New', monospace;
-    }
-
-    /* ── File Upload ──────────────────────────────── */
-    .file-upload {
-      position: relative;
-      margin-bottom: 16px;
-    }
-
-    .file-upload input[type="file"] {
-      position: absolute;
-      width: 100%;
-      height: 100%;
-      opacity: 0;
-      cursor: pointer;
-      top: 0;
-      left: 0;
-    }
-
-    .file-upload label {
-      display: block;
-      padding: 14px;
-      border: 2px dashed rgba(255, 255, 255, 0.15);
-      border-radius: 12px;
-      font-size: 0.85rem;
-      color: #aaa;
-      cursor: pointer;
-      transition: border-color 0.3s, color 0.3s;
-    }
-
-    .file-upload:hover label,
-    .file-upload.has-file label {
-      border-color: rgba(0, 210, 255, 0.4);
-      color: #00d2ff;
-    }
-
-    /* ── Progress Bar ─────────────────────────────── */
-    .progress-container {
-      background: rgba(255, 255, 255, 0.06);
-      border-radius: 10px;
-      height: 28px;
+    .device-card {
       position: relative;
       overflow: hidden;
-      margin-bottom: 12px;
     }
 
-    .progress-bar {
-      height: 100%;
-      background: linear-gradient(90deg, #00b894, #00cec9);
-      border-radius: 10px;
-      transition: width 0.3s ease;
-      min-width: 0%;
+    .device-header {
+      display: flex;
+      justify-content: space-between;
+      align-items: flex-start;
+      margin-bottom: 1.5rem;
     }
 
-    .progress-text {
-      position: absolute;
-      top: 50%;
-      left: 50%;
-      transform: translate(-50%, -50%);
+    .device-title {
+      font-size: 1.25rem;
+      font-weight: 600;
+      color: white;
+      margin-bottom: 0.25rem;
+    }
+
+    .device-id {
+      font-size: 0.875rem;
+      color: var(--text-muted);
+      font-family: monospace;
+    }
+
+    .status-badge {
+      padding: 0.25rem 0.75rem;
+      border-radius: 999px;
       font-size: 0.75rem;
-      font-weight: 700;
-      color: #fff;
-      text-shadow: 0 1px 3px rgba(0, 0, 0, 0.5);
+      font-weight: 600;
+      display: inline-flex;
+      align-items: center;
+      gap: 0.375rem;
     }
+    .status-badge.online { background: rgba(16, 185, 129, 0.1); color: var(--success); }
+    .status-badge.online::before { content: ''; width: 6px; height: 6px; border-radius: 50%; background: var(--success); }
+    .status-badge.offline { background: rgba(239, 68, 68, 0.1); color: var(--danger); }
+    .status-badge.offline::before { content: ''; width: 6px; height: 6px; border-radius: 50%; background: var(--danger); }
 
-    /* ── OTA Status Message ────────────────────────── */
-    .ota-status {
-      font-size: 0.8rem;
-      padding: 10px;
-      border-radius: 10px;
-      margin-bottom: 12px;
-      text-align: center;
-    }
-
-    .ota-status.success {
-      background: rgba(0, 184, 148, 0.15);
-      color: #00b894;
-    }
-
-    .ota-status.error {
-      background: rgba(214, 48, 49, 0.15);
-      color: #e17055;
-    }
-
-    .ota-status.info {
-      background: rgba(253, 203, 110, 0.15);
-      color: #fdcb6e;
-    }
-
-    /* ── Upload Button ────────────────────────────── */
-    .btn-upload {
-      background: linear-gradient(135deg, #6c5ce7, #a29bfe);
-      box-shadow: 0 4px 15px rgba(108, 92, 231, 0.4);
+    .power-btn {
       width: 100%;
-    }
-
-    .btn-upload:hover:not(:disabled) {
-      box-shadow: 0 6px 25px rgba(108, 92, 231, 0.6);
-    }
-
-    /* ── Updating State ───────────────────────────── */
-    .card.updating {
-      border-color: rgba(108, 92, 231, 0.4);
-      box-shadow: 0 8px 32px rgba(0, 0, 0, 0.4),
-        0 0 20px rgba(108, 92, 231, 0.2);
-    }
-
-    .hidden {
-      display: none !important;
-    }
-
-    /* ── Toggle Switch ──────────────────────────────── */
-    .toggle-container {
+      height: 80px;
+      border-radius: 16px;
+      border: 1px solid var(--card-border);
+      background: rgba(0, 0, 0, 0.2);
+      color: white;
+      font-size: 1.25rem;
+      font-weight: 600;
+      cursor: pointer;
+      transition: all 0.3s;
       display: flex;
       align-items: center;
-      justify-content: space-between;
-      margin: 16px 0;
-      background: rgba(255, 255, 255, 0.04);
-      padding: 12px 16px;
-      border-radius: 12px;
+      justify-content: center;
+      gap: 0.75rem;
+      margin-bottom: 1.5rem;
+      font-family: inherit;
+    }
+    .power-btn i { font-size: 1.5rem; transition: all 0.3s; }
+    
+    .power-btn.on { background: rgba(16, 185, 129, 0.1); border-color: var(--success); color: var(--success); }
+    .power-btn.on i { filter: drop-shadow(0 0 8px var(--success)); }
+    .power-btn.off { background: rgba(239, 68, 68, 0.1); border-color: var(--danger); color: var(--danger); }
+    
+    .power-btn:disabled { opacity: 0.5; cursor: not-allowed; }
+
+    .device-meta {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 1rem;
+      padding-top: 1.5rem;
+      border-top: 1px solid var(--card-border);
+    }
+    
+    .meta-item { display: flex; flex-direction: column; gap: 0.25rem; }
+    .meta-label { font-size: 0.75rem; color: var(--text-muted); text-transform: uppercase; letter-spacing: 0.05em; }
+    .meta-value { font-size: 0.875rem; font-weight: 500; }
+
+    .device-actions {
+      display: flex;
+      gap: 0.5rem;
+      margin-top: 1.5rem;
+    }
+    .device-actions button {
+      flex: 1;
+      padding: 0.625rem;
+      font-size: 0.875rem;
     }
 
-    .toggle-label {
-      font-size: 0.9rem;
-      font-weight: 600;
-      color: #ccc;
+    /* Modal */
+    .modal-overlay {
+      position: fixed; inset: 0; background: rgba(0, 0, 0, 0.6); backdrop-filter: blur(4px);
+      display: none; align-items: center; justify-content: center; z-index: 100;
+    }
+    .modal-overlay.active { display: flex; }
+    .modal { width: 100%; max-width: 400px; }
+    .modal-header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 1.5rem; }
+    .modal-close { background: none; border: none; color: var(--text-muted); cursor: pointer; font-size: 1.25rem; }
+    .modal-close:hover { color: white; }
+
+    /* Toast */
+    .toast-container { position: fixed; bottom: 2rem; right: 2rem; z-index: 1000; display: flex; flex-direction: column; gap: 0.5rem; }
+    .toast {
+      background: var(--card-bg); backdrop-filter: blur(16px);
+      border: 1px solid var(--card-border); border-radius: 12px;
+      padding: 1rem 1.5rem; color: white;
+      display: flex; align-items: center; gap: 0.75rem;
+      animation: slideIn 0.3s ease forwards;
+    }
+    .toast.success i { color: var(--success); }
+    .toast.error i { color: var(--danger); }
+    
+    @keyframes slideIn {
+      from { transform: translateX(100%); opacity: 0; }
+      to { transform: translateX(0); opacity: 1; }
+    }
+    @keyframes slideOut {
+      from { transform: translateX(0); opacity: 1; }
+      to { transform: translateX(100%); opacity: 0; }
     }
 
-    .switch {
-      position: relative;
-      display: inline-block;
-      width: 50px;
-      height: 26px;
+    .empty-state {
+      grid-column: 1 / -1;
+      text-align: center;
+      padding: 4rem 2rem;
+      color: var(--text-muted);
     }
-
-    .switch input {
-      opacity: 0;
-      width: 0;
-      height: 0;
+    .empty-state i { font-size: 4rem; margin-bottom: 1.5rem; opacity: 0.5; }
+    .empty-state h3 { color: white; font-size: 1.25rem; margin-bottom: 0.5rem; }
+    
+    /* WS Status */
+    .ws-status {
+      position: fixed; top: 1rem; left: 50%; transform: translateX(-50%);
+      padding: 0.5rem 1rem; border-radius: 999px;
+      font-size: 0.75rem; font-weight: 600;
+      background: rgba(0,0,0,0.5); backdrop-filter: blur(8px);
+      border: 1px solid var(--card-border);
+      display: flex; align-items: center; gap: 0.5rem;
+      transition: all 0.3s;
+      opacity: 0; pointer-events: none;
     }
-
-    .slider {
-      position: absolute;
-      cursor: pointer;
-      top: 0;
-      left: 0;
-      right: 0;
-      bottom: 0;
-      background-color: rgba(255, 255, 255, 0.1);
-      transition: .4s;
-      border-radius: 26px;
-    }
-
-    .slider:before {
-      position: absolute;
-      content: "";
-      height: 18px;
-      width: 18px;
-      left: 4px;
-      bottom: 4px;
-      background-color: white;
-      transition: .4s;
-      border-radius: 50%;
-    }
-
-    input:checked+.slider {
-      background: linear-gradient(135deg, #00b894, #00cec9);
-    }
-
-    input:checked+.slider:before {
-      transform: translateX(24px);
-    }
-
-    /* ── Responsive ────────────────────────────────── */
-    @media (max-width: 400px) {
-      .card {
-        padding: 28px 20px;
-      }
-
-      h1 {
-        font-size: 1.3rem;
-      }
-
-      .btn {
-        padding: 14px 8px;
-        font-size: 0.9rem;
-      }
-    }
+    .ws-status.visible { opacity: 1; }
+    .ws-status.connected { border-color: rgba(16, 185, 129, 0.3); color: var(--success); }
+    .ws-status.disconnected { border-color: rgba(239, 68, 68, 0.3); color: var(--danger); }
   </style>
 </head>
-
 <body>
-  <div class="card">
-    <h1>ESP8266 LED Controller</h1>
-    <p class="subtitle">WebSocket · Real-Time Control</p>
 
-    <!-- Connection Status Badges -->
-    <div style="display: flex; gap: 10px; justify-content: center; margin-bottom: 28px;">
-      <div class="connection-status disconnected" id="backendConnectionStatus" style="margin-bottom: 0;">
-        <span class="dot"></span>
-        <span id="backendConnectionText">Backend: Disconnected</span>
-      </div>
-      <div class="connection-status disconnected" id="wsConnectionStatus" style="margin-bottom: 0;">
-        <span class="dot"></span>
-        <span id="wsConnectionText">WS: Disconnected</span>
-      </div>
-    </div>
-
-    <!-- LED State Display -->
-    <div class="status-container">
-      <div class="led-icon off" id="ledIcon">💡</div>
-      <p class="status-label">LED Status</p>
-      <p class="status-value off" id="ledState">OFF</p>
-    </div>
-
-    <!-- Control Buttons -->
-    <div class="buttons">
-      <button class="btn btn-on" id="btnOn" onclick="sendCommand('LED_ON')" disabled>
-        ⚡ Turn ON
-      </button>
-      <button class="btn btn-off" id="btnOff" onclick="sendCommand('LED_OFF')" disabled>
-        ⭘ Turn OFF
-      </button>
-    </div>
-
-    <div style="height: 1px; background: rgba(255,255,255,0.1); margin: 24px 0;"></div>
-
-    <!-- WebSocket Toggle -->
-
-
-    <button class="btn btn-reset" id="btnReset" onclick="factoryReset()">
-      ⚠️ Factory Reset Device
-    </button>
-
-    <!-- Firmware Update Section -->
-    <div class="divider"></div>
-    <div id="otaSection">
-      <p class="section-title">Firmware Update</p>
-
-      <div class="version-info">
-        <span class="version-label">Current Version</span>
-        <span class="version-value" id="firmwareVersion">—</span>
-      </div>
-
-      <p class="ota-status hidden" id="otaStatus"></p>
-
-      <button class="btn btn-upload" id="btnUpload" onclick="triggerOTA()">
-        📦 Trigger OTA Update
-      </button>
-    </div>
-
-    <p class="footer">REST Client — Microservice Architecture</p>
+  <!-- WS Status Indicator -->
+  <div id="wsStatus" class="ws-status">
+    <i class="fas fa-circle"></i> <span>Connecting to realtime server...</span>
   </div>
 
+  <!-- Login View -->
+  <div id="loginView" class="view">
+    <div class="auth-container glass-card">
+      <div class="auth-header">
+        <i class="fa-solid fa-microchip"></i>
+        <h1>IoT Platform</h1>
+        <p>Sign in to manage your devices</p>
+      </div>
+      <form id="loginForm">
+        <div class="form-group">
+          <label>Email Address</label>
+          <input type="email" id="loginEmail" required placeholder="you@example.com">
+        </div>
+        <div class="form-group">
+          <label>Password</label>
+          <input type="password" id="loginPassword" required placeholder="••••••••">
+        </div>
+        <button type="submit" class="btn" id="loginBtn">
+          <i class="fa-solid fa-right-to-bracket"></i> Sign In
+        </button>
+      </form>
+      <div class="auth-links">
+        Don't have an account? <a onclick="switchView('registerView')">Create one</a>
+      </div>
+    </div>
+  </div>
+
+  <!-- Register View -->
+  <div id="registerView" class="view">
+    <div class="auth-container glass-card">
+      <div class="auth-header">
+        <i class="fa-solid fa-user-plus"></i>
+        <h1>Create Account</h1>
+        <p>Join the IoT platform</p>
+      </div>
+      <form id="registerForm">
+        <div class="form-group">
+          <label>Email Address</label>
+          <input type="email" id="regEmail" required placeholder="you@example.com">
+        </div>
+        <div class="form-group">
+          <label>Password</label>
+          <input type="password" id="regPassword" required placeholder="At least 6 characters" minlength="6">
+        </div>
+        <button type="submit" class="btn" id="regBtn">
+          <i class="fa-solid fa-user-check"></i> Create Account
+        </button>
+      </form>
+      <div class="auth-links">
+        Already have an account? <a onclick="switchView('loginView')">Sign in</a>
+      </div>
+    </div>
+  </div>
+
+  <!-- Dashboard View -->
+  <div id="dashboardView" class="view">
+    <div class="dashboard-header">
+      <div class="user-info">
+        <div class="avatar" id="userAvatar">U</div>
+        <div>
+          <div style="font-weight: 600;" id="userEmailDisplay">user@example.com</div>
+          <div style="font-size: 0.875rem; color: var(--text-muted);">IoT Administrator</div>
+        </div>
+      </div>
+      <button class="logout-btn" onclick="logout()">
+        <i class="fa-solid fa-arrow-right-from-bracket"></i> Sign Out
+      </button>
+    </div>
+
+    <div class="actions-bar">
+      <button class="btn btn-claim" onclick="openClaimModal()">
+        <i class="fa-solid fa-plus"></i> Claim New Device
+      </button>
+    </div>
+
+    <div class="devices-grid" id="devicesGrid">
+      <!-- Devices injected here -->
+    </div>
+  </div>
+
+  <!-- Claim Modal -->
+  <div class="modal-overlay" id="claimModal">
+    <div class="glass-card modal">
+      <div class="modal-header">
+        <h2>Claim Device</h2>
+        <button class="modal-close" onclick="closeClaimModal()"><i class="fa-solid fa-xmark"></i></button>
+      </div>
+      <form id="claimForm">
+        <div class="form-group">
+          <label>Device ID</label>
+          <input type="text" id="claimDeviceId" required placeholder="e.g. DEVICE-000381">
+          <p style="font-size: 0.75rem; color: var(--text-muted); margin-top: 0.5rem;">
+            Enter the ID shown on the device's configuration screen.
+          </p>
+        </div>
+        <button type="submit" class="btn" id="claimBtn">
+          Claim Device
+        </button>
+      </form>
+    </div>
+  </div>
+
+  <div class="toast-container" id="toastContainer"></div>
+
   <script>
-    // ╔══════════════════════════════════════════════════════════╗
-    // ║              CONFIGURATION                               ║
-    // ╚══════════════════════════════════════════════════════════╝
+    // Configuration
+    const API_URL = 'http://localhost:3000';
+    const WS_URL = 'ws://localhost:3001';
+    
+    // State
+    let token = localStorage.getItem('iot_token');
+    let user = null;
+    let devices = [];
+    let ws = null;
+    let reconnectTimer = null;
 
-    const BACKEND_URL = "http://localhost:3000"; // Backend services are deployed on localhost, just like this client.
-    const DEVICE_ID = "1234567890123456";
-    const POLLING_INTERVAL = 2000; // Poll backend every 2 seconds
-
-    const ESP_HOST = "iot-led.local";
-    const WS_URL = `ws://${ESP_HOST}:81`;
-    const WS_RECONNECT_INTERVAL = 3000;
-
-    // ╔══════════════════════════════════════════════════════════╗
-    // ║              DOM REFERENCES                               ║
-    // ╚══════════════════════════════════════════════════════════╝
-
-    const backendConnectionStatusEl = document.getElementById('backendConnectionStatus');
-    const backendConnectionTextEl = document.getElementById('backendConnectionText');
-    const wsConnectionStatusEl = document.getElementById('wsConnectionStatus');
-    const wsConnectionTextEl = document.getElementById('wsConnectionText');
-    const ledIconEl = document.getElementById('ledIcon');
-    const ledStateEl = document.getElementById('ledState');
-    const btnOn = document.getElementById('btnOn');
-    const btnOff = document.getElementById('btnOff');
-    const btnReset = document.getElementById('btnReset');
-    const btnUpload = document.getElementById('btnUpload');
-    const otaStatus = document.getElementById('otaStatus');
-    const firmwareVersionEl = document.getElementById('firmwareVersion');
-
-    let pollingTimer = null;
-    let backendConnected = false;
-    let lastKnownVersion = '—';
-
-    // ╔══════════════════════════════════════════════════════════╗
-    // ║              REST API CLIENT                              ║
-    // ╚══════════════════════════════════════════════════════════╝
-
-    function updateConnectionStatus(connected) {
-      if (connected && !backendConnected) {
-        backendConnectionStatusEl.className = 'connection-status connected';
-        backendConnectionTextEl.textContent = 'Backend: Connected';
-        backendConnected = true;
-        updateButtonState(true);
-      } else if (!connected && backendConnected) {
-        backendConnectionStatusEl.className = 'connection-status disconnected';
-        backendConnectionTextEl.textContent = 'Backend: Disconnected';
-        backendConnected = false;
-        updateButtonState(false);
-      }
-    }
-
-    function updateButtonState(enabled) {
-      btnOn.disabled = !enabled;
-      btnOff.disabled = !enabled;
-      btnReset.disabled = !enabled;
-      btnUpload.disabled = !enabled;
-    }
-
-    function updateLEDDisplay(state) {
-      const isOn = (state === 'ON');
-      ledIconEl.className = 'led-icon ' + (isOn ? 'on' : 'off');
-      ledStateEl.textContent = state;
-      ledStateEl.className = 'status-value ' + (isOn ? 'on' : 'off');
-    }
-
-    // ── fetchState() ─────────────────────────────────────────
-    // Periodically polls the backend for the device state
-    async function fetchState() {
-      try {
-        const response = await fetch(`${BACKEND_URL}/devices/${DEVICE_ID}/state`);
-        if (response.ok) {
-          const data = await response.json();
-          updateConnectionStatus(true);
-
-          if (data.led) {
-            updateLEDDisplay(data.led);
+    // Initialize
+    async function init() {
+      if (token) {
+        try {
+          // Validate token and get profile
+          const res = await fetch(`${API_URL}/auth/profile`, {
+            headers: { 'Authorization': `Bearer ${token}` }
+          });
+          
+          if (res.ok) {
+            user = await res.json();
+            setupDashboard();
+            switchView('dashboardView');
+          } else {
+            logout();
           }
-
-          // Optionally display device online status if provided by backend
-          // Assuming backend might update version in state if available
-        } else {
-          throw new Error('Backend returned ' + response.status);
+        } catch (e) {
+          console.error('Failed to load profile', e);
+          switchView('loginView');
         }
-      } catch (err) {
-        console.error('[HTTP] Failed to fetch state:', err);
-        updateConnectionStatus(false);
+      } else {
+        switchView('loginView');
       }
     }
 
-    // ── sendCommand() ────────────────────────────────────────
-    // Sends LED command to backend
-    async function sendCommand(command) {
-      if (!backendConnected) return;
+    // UI Helpers
+    function switchView(viewId) {
+      document.querySelectorAll('.view').forEach(v => v.classList.remove('active'));
+      document.getElementById(viewId).classList.add('active');
+    }
 
-      const endpoint = command === 'LED_ON' ? 'on' : 'off';
-      console.log(`[HTTP] Sending command: ${command}`);
+    function showToast(message, type = 'success') {
+      const container = document.getElementById('toastContainer');
+      const toast = document.createElement('div');
+      toast.className = `toast ${type}`;
+      
+      const icon = type === 'success' ? 'fa-check-circle' : 'fa-circle-exclamation';
+      toast.innerHTML = `<i class="fa-solid ${icon}"></i> <span>${message}</span>`;
+      
+      container.appendChild(toast);
+      
+      setTimeout(() => {
+        toast.style.animation = 'slideOut 0.3s ease forwards';
+        setTimeout(() => toast.remove(), 300);
+      }, 3000);
+    }
 
-      try {
-        const response = await fetch(`${BACKEND_URL}/devices/${DEVICE_ID}/led/${endpoint}`, {
-          method: 'POST'
-        });
-
-        if (!response.ok) {
-          console.error('[HTTP] Command failed:', response.status);
-        }
-      } catch (err) {
-        console.error('[HTTP] Error sending command:', err);
+    function setLoading(btnId, isLoading) {
+      const btn = document.getElementById(btnId);
+      if (isLoading) {
+        btn.dataset.original = btn.innerHTML;
+        btn.innerHTML = '<i class="fa-solid fa-circle-notch fa-spin"></i> Processing...';
+        btn.disabled = true;
+      } else {
+        btn.innerHTML = btn.dataset.original;
+        btn.disabled = false;
       }
     }
 
-    // ── factoryReset() ─────────────────────────────────────
-    async function factoryReset() {
-      if (!confirm("Are you sure? This will erase WiFi credentials on the device.")) {
-        return;
-      }
-
-      console.log('[HTTP] Requesting factory reset via backend...');
+    // Authentication
+    document.getElementById('loginForm').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      setLoading('loginBtn', true);
+      
+      const email = document.getElementById('loginEmail').value;
+      const password = document.getElementById('loginPassword').value;
+      
       try {
-        const response = await fetch(`${BACKEND_URL}/devices/${DEVICE_ID}/factory-reset`, {
-          method: 'POST'
-        });
-
-        if (response.ok) {
-          alert("Factory reset command sent via backend.");
-        } else {
-          alert("Failed to send factory reset command.");
-        }
-      } catch (err) {
-        console.error('[HTTP] Error during reset:', err);
-        alert("Error: Could not reach the backend.");
-      }
-    }
-
-    // ── triggerOTA() ───────────────────────────────────────
-    // Triggers OTA update via backend
-    async function triggerOTA() {
-      if (!confirm('Trigger firmware update?\n\nThe device will download the latest firmware and restart.')) {
-        return;
-      }
-
-      console.log('[OTA] Triggering OTA update via backend...');
-
-      otaStatus.textContent = 'Triggering OTA...';
-      otaStatus.className = 'ota-status info';
-      otaStatus.classList.remove('hidden');
-      updateButtonState(false);
-
-      try {
-        const response = await fetch(`${BACKEND_URL}/devices/${DEVICE_ID}/ota`, {
+        const res = await fetch(`${API_URL}/auth/login`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ version: '1.1.0' })
+          body: JSON.stringify({ email, password })
         });
-
-        if (response.ok) {
-          otaStatus.textContent = '✓ OTA command sent successfully. Device is updating...';
-          otaStatus.className = 'ota-status success';
+        
+        const data = await res.json();
+        
+        if (res.ok) {
+          token = data.token;
+          user = data.user;
+          localStorage.setItem('iot_token', token);
+          setupDashboard();
+          switchView('dashboardView');
+          showToast('Signed in successfully');
         } else {
-          otaStatus.textContent = '✗ Failed to trigger OTA update.';
-          otaStatus.className = 'ota-status error';
+          showToast(data.message || 'Login failed', 'error');
         }
       } catch (err) {
-        console.error('[HTTP] Network error during OTA trigger:', err);
-        otaStatus.textContent = '✗ Network error. Could not reach the backend.';
-        otaStatus.className = 'ota-status error';
+        showToast('Network error. Is the backend running?', 'error');
+      } finally {
+        setLoading('loginBtn', false);
       }
+    });
 
-      setTimeout(() => updateButtonState(backendConnected), 3000);
+    document.getElementById('registerForm').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      setLoading('regBtn', true);
+      
+      const email = document.getElementById('regEmail').value;
+      const password = document.getElementById('regPassword').value;
+      
+      try {
+        const res = await fetch(`${API_URL}/auth/register`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ email, password })
+        });
+        
+        const data = await res.json();
+        
+        if (res.ok) {
+          showToast('Account created! Please sign in.');
+          document.getElementById('loginEmail').value = email;
+          switchView('loginView');
+        } else {
+          showToast(data.message || 'Registration failed', 'error');
+        }
+      } catch (err) {
+        showToast('Network error', 'error');
+      } finally {
+        setLoading('regBtn', false);
+      }
+    });
+
+    function logout() {
+      token = null;
+      user = null;
+      localStorage.removeItem('iot_token');
+      if (ws) ws.close();
+      switchView('loginView');
     }
 
-    // ╔══════════════════════════════════════════════════════════╗
-    // ║              WEBSOCKET CLIENT (Local Real-Time)           ║
-    // ╚══════════════════════════════════════════════════════════╝
+    // Dashboard & Devices
+    async function setupDashboard() {
+      document.getElementById('userEmailDisplay').textContent = user.email;
+      document.getElementById('userAvatar').textContent = user.email.charAt(0).toUpperCase();
+      
+      await loadDevices();
+      connectWebSocket();
+    }
 
-    let socket = null;
-    let wsReconnectTimer = null;
-    let wsConnected = false;
+    async function loadDevices() {
+      try {
+        const res = await fetch(`${API_URL}/devices/my-devices`, {
+          headers: { 'Authorization': `Bearer ${token}` }
+        });
+        
+        if (res.ok) {
+          devices = await res.json();
+          renderDevices();
+        }
+      } catch (e) {
+        console.error('Failed to load devices', e);
+      }
+    }
 
-    function updateWSConnectionStatus(status) {
-      const classMap = {
-        'connected': 'connected',
-        'disconnected': 'disconnected',
-        'reconnecting': 'reconnecting'
+    function renderDevices() {
+      const grid = document.getElementById('devicesGrid');
+      grid.innerHTML = '';
+      
+      if (devices.length === 0) {
+        grid.innerHTML = `
+          <div class="empty-state glass-card">
+            <i class="fa-solid fa-microchip"></i>
+            <h3>No devices yet</h3>
+            <p>Claim a device using its Device ID to get started.</p>
+          </div>
+        `;
+        return;
+      }
+      
+      devices.forEach(device => {
+        const isOnline = device.online;
+        const isOn = device.ledState === 'ON';
+        const powerClass = isOn ? 'on' : 'off';
+        const powerIcon = isOn ? 'fa-lightbulb' : 'fa-lightbulb'; // Same icon, different styling
+        const statusClass = isOnline ? 'online' : 'offline';
+        const statusText = isOnline ? 'Online' : 'Offline';
+        const lastSeen = device.lastSeen ? new Date(device.lastSeen).toLocaleString() : 'Never';
+        
+        const card = document.createElement('div');
+        card.className = 'glass-card device-card';
+        card.id = `device-${device.deviceId}`;
+        card.innerHTML = `
+          <div class="device-header">
+            <div>
+              <div class="device-title">Smart LED Controller</div>
+              <div class="device-id">${device.deviceId}</div>
+            </div>
+            <div class="status-badge ${statusClass}">
+              ${statusText}
+            </div>
+          </div>
+          
+          <button class="power-btn ${powerClass}" onclick="toggleDevice('${device.deviceId}', '${isOn ? 'off' : 'on'}')" ${!isOnline ? 'disabled' : ''}>
+            <i class="fa-solid ${powerIcon}"></i>
+            ${isOn ? 'TURN OFF' : 'TURN ON'}
+          </button>
+          
+          <div class="device-meta">
+            <div class="meta-item">
+              <span class="meta-label">Hostname</span>
+              <span class="meta-value">${device.hostname || 'Unknown'}</span>
+            </div>
+            <div class="meta-item">
+              <span class="meta-label">Firmware</span>
+              <span class="meta-value">v${device.firmwareVersion}</span>
+            </div>
+            <div class="meta-item" style="grid-column: 1 / -1">
+              <span class="meta-label">Last Seen</span>
+              <span class="meta-value">${lastSeen}</span>
+            </div>
+          </div>
+          
+          <div class="device-actions">
+            <button class="btn outline" onclick="triggerOTA('${device.deviceId}')" ${!isOnline ? 'disabled' : ''}>
+              <i class="fa-solid fa-cloud-arrow-down"></i> OTA Update
+            </button>
+            <button class="btn outline danger" onclick="factoryReset('${device.deviceId}')" ${!isOnline ? 'disabled' : ''}>
+              <i class="fa-solid fa-rotate-left"></i> Reset
+            </button>
+          </div>
+        `;
+        grid.appendChild(card);
+      });
+    }
+
+    // Device Actions (REST to Backend -> MQTT to Device)
+    async function toggleDevice(deviceId, action) {
+      try {
+        const res = await fetch(`${API_URL}/devices/${deviceId}/led/${action}`, {
+          method: 'POST',
+          headers: { 'Authorization': `Bearer ${token}` }
+        });
+        if (!res.ok) throw new Error('Command failed');
+        
+        // Optimistic UI update (will be confirmed by WS)
+        const device = devices.find(d => d.deviceId === deviceId);
+        if (device) {
+          device.ledState = action.toUpperCase();
+          renderDevices();
+        }
+      } catch (e) {
+        showToast('Failed to send command', 'error');
+      }
+    }
+
+    async function triggerOTA(deviceId) {
+      if(!confirm('Are you sure you want to trigger an OTA update? The device will restart.')) return;
+      try {
+        const res = await fetch(`${API_URL}/devices/${deviceId}/ota`, {
+          method: 'POST',
+          headers: { 'Authorization': `Bearer ${token}` }
+        });
+        if (res.ok) showToast('OTA Update command sent');
+        else showToast('Failed to send OTA command', 'error');
+      } catch (e) {
+        showToast('Network error', 'error');
+      }
+    }
+
+    async function factoryReset(deviceId) {
+      if(!confirm('DANGER: This will clear Wi-Fi credentials on the device. It will need to be reconfigured via its Captive Portal. Proceed?')) return;
+      try {
+        const res = await fetch(`${API_URL}/devices/${deviceId}/factory-reset`, {
+          method: 'POST',
+          headers: { 'Authorization': `Bearer ${token}` }
+        });
+        if (res.ok) showToast('Factory Reset command sent');
+        else showToast('Failed to send reset command', 'error');
+      } catch (e) {
+        showToast('Network error', 'error');
+      }
+    }
+
+    // Claiming
+    function openClaimModal() { document.getElementById('claimModal').classList.add('active'); }
+    function closeClaimModal() { 
+      document.getElementById('claimModal').classList.remove('active'); 
+      document.getElementById('claimForm').reset();
+    }
+
+    document.getElementById('claimForm').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      setLoading('claimBtn', true);
+      const deviceId = document.getElementById('claimDeviceId').value.trim();
+      
+      try {
+        const res = await fetch(`${API_URL}/devices/claim`, {
+          method: 'POST',
+          headers: { 
+            'Content-Type': 'application/json',
+            'Authorization': `Bearer ${token}`
+          },
+          body: JSON.stringify({ deviceId })
+        });
+        
+        const data = await res.json();
+        
+        if (res.ok) {
+          showToast('Device claimed successfully!');
+          closeClaimModal();
+          await loadDevices(); // Reload list
+        } else {
+          showToast(data.message || 'Failed to claim device', 'error');
+        }
+      } catch (err) {
+        showToast('Network error', 'error');
+      } finally {
+        setLoading('claimBtn', false);
+      }
+    });
+
+    // WebSocket (Backend -> Client Push Notifications)
+    function connectWebSocket() {
+      if (!token) return;
+      if (ws) ws.close();
+      
+      updateWsStatus('connecting');
+      
+      ws = new WebSocket(`${WS_URL}?token=${token}`);
+      
+      ws.onopen = () => {
+        updateWsStatus('connected');
+        if (reconnectTimer) clearInterval(reconnectTimer);
       };
-      wsConnectionStatusEl.className = 'connection-status ' + (classMap[status] || 'disconnected');
-
-      switch (status) {
-        case 'connected':
-          wsConnectionTextEl.textContent = 'WS: Connected';
-          wsConnected = true;
-          break;
-        case 'disconnected':
-          wsConnectionTextEl.textContent = 'WS: Disconnected';
-          wsConnected = false;
-          break;
-        case 'reconnecting':
-          wsConnectionTextEl.textContent = 'WS: Reconnecting...';
-          wsConnected = false;
-          break;
-      }
-    }
-
-    function connectWS() {
-      if (socket) socket.close();
-
-      console.log(`[WS] Connecting to ${WS_URL}...`);
-      updateWSConnectionStatus('reconnecting');
-
-      socket = new WebSocket(WS_URL);
-
-      socket.onopen = function () {
-        console.log('[WS] Connected!');
-        updateWSConnectionStatus('connected');
-        if (wsReconnectTimer) {
-          clearTimeout(wsReconnectTimer);
-          wsReconnectTimer = null;
+      
+      ws.onmessage = (event) => {
+        try {
+          const msg = JSON.parse(event.data);
+          
+          if (msg.type === 'state_update') {
+            const deviceId = msg.deviceId;
+            const data = msg.data;
+            
+            // Find device and update memory state
+            const deviceIndex = devices.findIndex(d => d.deviceId === deviceId);
+            if (deviceIndex > -1) {
+              // Update specific fields
+              if (data.led !== undefined) devices[deviceIndex].ledState = data.led;
+              if (data.online !== undefined) devices[deviceIndex].online = data.online;
+              if (data.lastSeen !== undefined) devices[deviceIndex].lastSeen = data.lastSeen;
+              if (data.firmwareVersion !== undefined) devices[deviceIndex].firmwareVersion = data.firmwareVersion;
+              
+              // Re-render UI
+              renderDevices();
+              
+              // Flash card border to indicate update
+              const card = document.getElementById(`device-${deviceId}`);
+              if (card) {
+                card.style.borderColor = 'var(--primary)';
+                setTimeout(() => card.style.borderColor = 'var(--card-border)', 500);
+              }
+            }
+          }
+        } catch (e) {
+          console.error('WS message error', e);
         }
       };
-
-      socket.onmessage = function (event) {
-        console.log('[WS] Received:', event.data);
-        if (event.data.startsWith('LED_STATE:')) {
-          const state = event.data.split(':')[1];
-          updateLEDDisplay(state);
+      
+      ws.onclose = () => {
+        updateWsStatus('disconnected');
+        // Auto-reconnect
+        if (token) {
+          reconnectTimer = setTimeout(connectWebSocket, 5000);
         }
       };
-
-      socket.onclose = function () {
-        console.log('[WS] Connection closed');
-        updateWSConnectionStatus('disconnected');
-        scheduleWSReconnect();
-      };
-
-      socket.onerror = function (error) {
-        console.error('[WS] Error:', error);
-        updateWSConnectionStatus('disconnected');
+      
+      ws.onerror = (e) => {
+        console.error('WebSocket Error:', e);
       };
     }
 
-    function scheduleWSReconnect() {
-      if (wsReconnectTimer) return;
-      console.log(`[WS] Reconnecting in ${WS_RECONNECT_INTERVAL / 1000}s...`);
-      wsReconnectTimer = setTimeout(() => {
-        wsReconnectTimer = null;
-        connectWS();
-      }, WS_RECONNECT_INTERVAL);
+    function updateWsStatus(status) {
+      const el = document.getElementById('wsStatus');
+      const icon = el.querySelector('i');
+      const text = el.querySelector('span');
+      
+      el.className = 'ws-status visible';
+      
+      if (status === 'connecting') {
+        icon.className = 'fa-solid fa-circle-notch fa-spin';
+        text.textContent = 'Connecting to real-time server...';
+        el.style.borderColor = 'rgba(255,255,255,0.2)';
+      } else if (status === 'connected') {
+        el.className = 'ws-status visible connected';
+        icon.className = 'fa-solid fa-circle';
+        text.textContent = 'Live updates active';
+        // Hide after 3s
+        setTimeout(() => el.classList.remove('visible'), 3000);
+      } else if (status === 'disconnected') {
+        el.className = 'ws-status visible disconnected';
+        icon.className = 'fa-solid fa-circle-xmark';
+        text.textContent = 'Disconnected. Reconnecting...';
+      }
     }
 
-    // ╔══════════════════════════════════════════════════════════╗
-    // ║              INITIALIZATION                               ║
-    // ╚══════════════════════════════════════════════════════════╝
-
-    function init() {
-      updateConnectionStatus(false);
-      updateWSConnectionStatus('disconnected');
-
-      fetchState(); // Initial fetch
-      pollingTimer = setInterval(fetchState, POLLING_INTERVAL);
-
-      connectWS(); // Start local real-time connection
-    }
-
+    // Boot
     init();
   </script>
 </body>
-
 </html>

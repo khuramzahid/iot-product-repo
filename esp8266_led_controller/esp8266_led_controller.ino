@@ -1,7 +1,7 @@
 /*
  * ============================================================
- *  ESP8266 LED Controller — Iteration 5
- *  OTA (Over-the-Air) Firmware Updates
+ *  ESP8266 LED Controller — Iteration 8
+ *  Device Provisioning + Multi-User Platform
  * ============================================================
  *
  *  Board:     ESP-12E / NodeMCU ESP8266
@@ -144,11 +144,14 @@ const uint16_t BACKEND_SERVER_PORT = 8080;
 #define WIFI_TIMEOUT_MS  20000        // 20 seconds connection timeout
 
 // EEPROM Layout
-#define EEPROM_SIZE      128
+#define EEPROM_SIZE      256
 #define EEPROM_MAGIC     0xAA
 #define ADDR_MAGIC       0
 #define ADDR_SSID        1            // 32 bytes max
 #define ADDR_PASS        33           // 64 bytes max
+#define EEPROM_DEVID_MAGIC 0xBB
+#define ADDR_DEVID_MAGIC 97
+#define ADDR_DEVID       98           // 16 bytes for Device ID (e.g. DEVICE-000381)
 
 // ── Global Variables ────────────────────────────────────────
 enum DeviceMode { MODE_SETUP, MODE_NORMAL };
@@ -167,10 +170,11 @@ WebSocketsServer webSocket = WebSocketsServer(81);
 WiFiClientSecure wifiClient;
 WiFiClient wifiClientHttp;
 PubSubClient mqttClient(wifiClient);
-String deviceId="1234567890123456";
-String mqttCommandTopic="iot/1234567890123456/command";
-String mqttStateTopic="iot/1234567890123456/state";
-String mqttUpdateTopic="iot/1234567890123456/update";
+String deviceId = "";
+String mqttCommandTopic = "";
+String mqttStateTopic = "";
+String mqttUpdateTopic = "";
+String mdnsHostname = "iot-led";  // Derived from Device ID after provisioning
 
 String mqttHost = "";
 uint16_t mqttPort = 0;
@@ -314,10 +318,104 @@ void clearCredentials() {
   Serial.println("[EEPROM] Credentials cleared.");
 }
 
+// ── loadDeviceId() ──────────────────────────────────────────
+bool loadDeviceId() {
+  EEPROM.begin(EEPROM_SIZE);
+  uint8_t magic = EEPROM.read(ADDR_DEVID_MAGIC);
+  if (magic != EEPROM_DEVID_MAGIC) {
+    Serial.println("[EEPROM] No Device ID found.");
+    return false;
+  }
+  char devIdBuf[17];
+  for (int i = 0; i < 16; i++) devIdBuf[i] = EEPROM.read(ADDR_DEVID + i);
+  devIdBuf[16] = '\0';
+  deviceId = String(devIdBuf);
+  deviceId.trim();
+  Serial.println("[EEPROM] Device ID found: " + deviceId);
+  return deviceId.length() > 0;
+}
+
+// ── saveDeviceId() ──────────────────────────────────────────
+void saveDeviceId(String id) {
+  EEPROM.begin(EEPROM_SIZE);
+  EEPROM.write(ADDR_DEVID_MAGIC, EEPROM_DEVID_MAGIC);
+  for (int i = 0; i < 16; i++) {
+    EEPROM.write(ADDR_DEVID + i, (i < (int)id.length()) ? id[i] : '\0');
+  }
+  EEPROM.commit();
+  Serial.println("[EEPROM] Device ID saved: " + id);
+}
+
+// ── setupDeviceTopics() ─────────────────────────────────────
+void setupDeviceTopics() {
+  mqttCommandTopic = "iot/" + deviceId + "/command";
+  mqttStateTopic = "iot/" + deviceId + "/state";
+  mqttUpdateTopic = "iot/" + deviceId + "/update";
+  String numPart = deviceId.substring(deviceId.indexOf('-') + 1);
+  while (numPart.length() > 1 && numPart.startsWith("0")) {
+    numPart = numPart.substring(1);
+  }
+  mdnsHostname = "device" + numPart;
+  Serial.println("[DEVICE] Topics configured:");
+  Serial.println("  Command: " + mqttCommandTopic);
+  Serial.println("  State:   " + mqttStateTopic);
+  Serial.println("  Update:  " + mqttUpdateTopic);
+  Serial.println("  Hostname: " + mdnsHostname + ".local");
+}
+
+// ── provisionDevice() ──────────────────────────────────────
+bool provisionDevice() {
+  Serial.println("\n========================================");
+  Serial.println("  Device Provisioning");
+  Serial.println("========================================");
+  Serial.println("  Requesting Device ID from server...");
+  String url = "http://" + String(BACKEND_SERVER_IP) + ":" + String(BACKEND_SERVER_PORT) + "/devices/provision";
+  Serial.println("  URL: " + url);
+  const int maxRetries = 5;
+  for (int attempt = 1; attempt <= maxRetries; attempt++) {
+    Serial.printf("  Attempt %d of %d...\n", attempt, maxRetries);
+    HTTPClient http;
+    http.begin(wifiClientHttp, url);
+    http.addHeader("Content-Type", "application/json");
+    http.setTimeout(10000);
+    int httpCode = http.POST("{}");
+    if (httpCode == HTTP_CODE_OK || httpCode == 201) {
+      String payload = http.getString();
+      Serial.println("  Response: " + payload);
+      JsonDocument doc;
+      DeserializationError error = deserializeJson(doc, payload);
+      if (error) {
+        Serial.print("  JSON parse failed: ");
+        Serial.println(error.f_str());
+        http.end();
+        return false;
+      }
+      deviceId = doc["deviceId"].as<String>();
+      Serial.println("  Provisioned: " + deviceId);
+      Serial.println("  Saving to EEPROM...");
+      saveDeviceId(deviceId);
+      http.end();
+      Serial.println("========================================\n");
+      return true;
+    } else {
+      Serial.printf("  Failed, HTTP code: %d\n", httpCode);
+      http.end();
+      if (attempt < maxRetries) {
+        Serial.printf("  Retrying in %d seconds...\n", attempt * 2);
+        delay(attempt * 2000);
+      }
+    }
+  }
+  Serial.println("  Provisioning failed after all retries.");
+  Serial.println("========================================\n");
+  return false;
+}
+
 
 // ╔══════════════════════════════════════════════════════════╗
 // ║                 SETUP MODE (PROVISIONING)                ║
 // ╚══════════════════════════════════════════════════════════╝
+
 
 void handleProvisioningPage() {
   httpServer.send_P(200, "text/html", PROVISIONING_HTML);
@@ -374,23 +472,28 @@ void handleProvisionRequest() {
     saveCredentials(ssid, pass);
 
     // Build the mDNS hostname string for display
-    String hostnameStr = String(MDNS_HOSTNAME) + ".local";
+    String hostnameStr = mdnsHostname + ".local";
+    if (mdnsHostname == "iot-led") hostnameStr = String(MDNS_HOSTNAME) + ".local"; // fallback
 
-    // Send success response with hostname AND IP address
+    // Device ID display text
+    String devIdDisplay = deviceId.length() > 0 ? deviceId : "Pending";
+
+    // Send success response with Device ID, hostname AND IP address
     String html = "<!DOCTYPE html><html><head><meta name=\"viewport\" content=\"width=device-width, initial-scale=1.0\">"
       "<style>body{background:linear-gradient(135deg,#0f0c29,#302b63,#24243e);color:#fff;font-family:'Segoe UI',system-ui,sans-serif;text-align:center;padding:50px;min-height:100vh;display:flex;align-items:center;justify-content:center;}"
       ".card{background:rgba(255,255,255,0.06);backdrop-filter:blur(12px);border:1px solid rgba(255,255,255,0.1);border-radius:24px;padding:40px;max-width:420px;width:100%;}"
       "h2{color:#00b894;margin-bottom:16px;}p{color:#ccc;margin-bottom:12px;}"
-      ".hostname{font-size:1.8rem;font-weight:700;color:#00d2ff;margin:16px 0;letter-spacing:1px;}"
+      ".devid{font-size:1.6rem;font-weight:700;color:#ffd700;margin:12px 0;letter-spacing:2px;font-family:'Courier New',monospace;}"
+      ".hostname{font-size:1.4rem;font-weight:700;color:#00d2ff;margin:12px 0;letter-spacing:1px;}"
       ".ip{font-size:1.1rem;font-weight:600;color:#aaa;margin:8px 0;}"
+      ".label{font-size:0.75rem;text-transform:uppercase;letter-spacing:2px;color:#888;margin-top:16px;}"
       ".hint{font-size:0.78rem;color:#888;margin-top:20px;line-height:1.5;}</style></head>"
-      "<body><div class=\"card\"><h2>Configuration Successful</h2>"
-      "<p>Connected to:</p><p style=\"color:#fff;font-weight:600;\">" + ssid + "</p>"
-      "<p style=\"margin-top:16px;\">Hostname:</p><p class=\"hostname\">" + hostnameStr + "</p>"
-      "<p>Assigned IP:</p><p class=\"ip\">" + WiFi.localIP().toString() + "</p>"
-      "<p class=\"hint\">Device will restart in a few seconds.<br>"
-      "Use the hostname <b>" + hostnameStr + "</b> in your browser.<br>"
-      "No need to remember the IP address!</p>"
+      "<body><div class=\"card\"><h2>Device Provisioned Successfully</h2>"
+      "<p class=\"label\">Device ID</p><p class=\"devid\">" + devIdDisplay + "</p>"
+      "<p class=\"label\">Hostname</p><p class=\"hostname\">" + hostnameStr + "</p>"
+      "<p class=\"label\">IP Address</p><p class=\"ip\">" + WiFi.localIP().toString() + "</p>"
+      "<p class=\"hint\">Use the Device ID above to claim this device in the app.<br>"
+      "Device will restart in a few seconds.</p>"
       "</div></body></html>";
     httpServer.send(200, "text/html", html);
 
@@ -492,11 +595,12 @@ bool connectToStoredWiFi() {
 // running — the HTTP and WebSocket servers still work via IP.
 bool startMDNS() {
   Serial.println("[mDNS] Starting mDNS...");
+  const char* hostname = mdnsHostname.c_str();
 
-  if (MDNS.begin(MDNS_HOSTNAME)) {
+  if (MDNS.begin(hostname)) {
     Serial.println("[mDNS] mDNS started successfully.");
     Serial.print("[mDNS] Hostname: ");
-    Serial.print(MDNS_HOSTNAME);
+    Serial.print(hostname);
     Serial.println(".local");
     return true;
   } else {
@@ -513,12 +617,14 @@ void printNetworkInfo() {
   Serial.println("\n========================================");
   Serial.println("  Network Information");
   Serial.println("========================================");
-  Serial.print("  SSID:      ");
+  Serial.print("  Device ID:  ");
+  Serial.println(deviceId);
+  Serial.print("  SSID:       ");
   Serial.println(WiFi.SSID());
   Serial.print("  IP Address: ");
   Serial.println(WiFi.localIP());
   Serial.print("  Hostname:   ");
-  Serial.print(MDNS_HOSTNAME);
+  Serial.print(mdnsHostname);
   Serial.println(".local");
   Serial.println("========================================\n");
 }
@@ -758,6 +864,10 @@ bool downloadBootstrap() {
   Serial.println("  Requesting Bootstrap Configuration");
   Serial.println("========================================");
   
+  if (deviceId.length() == 0) {
+    Serial.println("  ERROR: No Device ID available for bootstrap.");
+    return false;
+  }
   String url = "http://" + String(BACKEND_SERVER_IP) + ":" + String(BACKEND_SERVER_PORT) + "/devices/" + deviceId + "/bootstrap";
   Serial.println("  URL: " + url);
   
@@ -886,8 +996,8 @@ void setup() {
 
   Serial.println("\n\n");
   Serial.println("╔══════════════════════════════════════╗");
-  Serial.println("║   ESP8266 LED Controller - v5.0      ║");
-  Serial.println("║   OTA Firmware Updates               ║");
+  Serial.println("║   ESP8266 LED Controller - v8.0      ║");
+  Serial.println("║   Device Provisioning + Auth         ║");
   Serial.println("╚══════════════════════════════════════╝");
   Serial.print("  Firmware Version: ");
   Serial.println(FIRMWARE_VERSION);
@@ -896,6 +1006,7 @@ void setup() {
   digitalWrite(LED_PIN, HIGH); // OFF
 
   // 1. Check for hardware factory reset button
+  //    Note: Factory reset clears Wi-Fi credentials but PRESERVES Device ID
   checkFactoryReset();
 
   // 2. Try to load credentials
@@ -904,20 +1015,33 @@ void setup() {
     if (connectToStoredWiFi()) {
       currentMode = MODE_NORMAL;
 
-      // 4. Start mDNS so the device is discoverable by hostname
+      // 4. Load or provision Device ID
+      if (!loadDeviceId()) {
+        // First boot — request Device ID from Firmware Service
+        if (!provisionDevice()) {
+          Serial.println("[BOOT] WARNING: Device provisioning failed. Continuing without Device ID.");
+        }
+      }
+
+      // 5. Setup MQTT topics from Device ID
+      if (deviceId.length() > 0) {
+        setupDeviceTopics();
+      }
+
+      // 6. Start mDNS so the device is discoverable by hostname
       startMDNS();
 
-      // 5. Print all network info (IP, hostname, SSID)
+      // 7. Print all network info (IP, hostname, SSID, Device ID)
       printNetworkInfo();
 
-      // 5.5 Setup MQTT via Bootstrap
-      if (downloadBootstrap()) {
+      // 8. Setup MQTT via Bootstrap
+      if (deviceId.length() > 0 && downloadBootstrap()) {
         wifiClient.setInsecure(); // Required for port 8883 (TLS)
         mqttClient.setCallback(handleMQTTMessage);
         connectToMQTT();
       }
 
-      // 6. Start servers
+      // 9. Start servers
       startWebSocketServer();
       startHTTPServer();
 

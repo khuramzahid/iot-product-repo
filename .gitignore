@@ -5,3 +5,5 @@
 *.elf
 *.map
 firmware-service/firmware/
+**/dist
+**/pgdata

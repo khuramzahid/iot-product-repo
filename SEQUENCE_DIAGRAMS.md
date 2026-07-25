@@ -1,133 +1,90 @@
-# 1. Device Bootstrap (ESP gets MQTT config)
+# Sequence Diagrams
+
+These sequence diagrams illustrate the interactions between the ESP8266 device, the microservices, the MQTT broker, and the HTML client in the Iteration 8 architecture.
+
+They are formatted to be directly pasted into [sequencediagram.org](https://sequencediagram.org/).
+
+## 1. Device Provisioning (First Boot)
 
 ```text
-title Device Bootstrap
-ESP8266->FirmwareService: GET /devices/device123/bootstrap
-FirmwareService-->ESP8266: MQTT host, port, username, password
-ESP8266->HiveMQ: CONNECT
-HiveMQ-->ESP8266: CONNACK
-ESP8266->HiveMQ: SUBSCRIBE iot/device123/command
-ESP8266->HiveMQ: SUBSCRIBE iot/device123/update
-ESP8266->HiveMQ: PUBLISH iot/device123/state (ONLINE)
+title 1. Device Provisioning (First Boot)
+
+participant "ESP8266" as Device
+participant "Firmware Service (8080)" as FS
+participant "PostgreSQL (firmware_db)" as DB
+
+Device->Device: Boot
+Device->Device: Read EEPROM (Check Device ID)
+alt No Device ID found
+    Device->FS: POST /devices/provision
+    FS->DB: UPDATE device_id_pool SET allocated = TRUE RETURNING device_id
+    DB-->FS: DEVICE-000381
+    FS-->Device: 201 Created { "deviceId": "DEVICE-000381" }
+    Device->Device: Save DEVICE-000381 to EEPROM
+end
+Device->FS: GET /devices/DEVICE-000381/bootstrap
+FS-->Device: 200 OK (MQTT Credentials)
 ```
 
----
-
-# 2. LED ON via HTML Client → Backend → MQTT → ESP
+## 2. User Authentication & Device Claiming
 
 ```text
-title LED ON Command
-HTMLClient->DeviceManagementService: POST /devices/device123/led/on
-DeviceManagementService->HiveMQ: PUBLISH iot/device123/command {LED_ON}
-HiveMQ-->ESP8266: LED_ON
-ESP8266->ESP8266: Turn LED ON
-ESP8266->HiveMQ: PUBLISH iot/device123/state {ON}
-HiveMQ-->DeviceManagementService: ON
-DeviceManagementService-->HTMLClient: 200 OK
+title 2. User Authentication & Device Claiming
+
+participant "User (Browser)" as User
+participant "Device Management Service" as DMS
+participant "PostgreSQL (dms_db)" as DB
+
+User->DMS: POST /auth/login { email, password }
+DMS->DB: Verify credentials
+DB-->DMS: User Profile
+DMS-->User: 200 OK { token: "eyJ..." }
+
+User->DMS: POST /devices/claim { deviceId: "DEVICE-000381" } (Bearer token)
+DMS->DB: Check if device exists and is unclaimed
+DB-->DMS: Valid
+DMS->DB: UPDATE devices SET claimed_by = UserID
+DMS-->User: 200 OK (Claim Successful)
 ```
 
----
-
-# 3. LED OFF via HTML Client → Backend → MQTT → ESP
+## 3. Real-Time State Updates (No Polling)
 
 ```text
-title LED OFF Command
-HTMLClient->DeviceManagementService: POST /devices/device123/led/off
-DeviceManagementService->HiveMQ: PUBLISH iot/device123/command {LED_OFF}
-HiveMQ-->ESP8266: LED_OFF
-ESP8266->ESP8266: Turn LED OFF
-ESP8266->HiveMQ: PUBLISH iot/device123/state {OFF}
-HiveMQ-->DeviceManagementService: OFF
-DeviceManagementService-->HTMLClient: 200 OK
+title 3. Real-Time State Updates (No Polling)
+
+participant "ESP8266" as Device
+participant "HiveMQ Broker" as Broker
+participant "Device Management Service" as DMS
+participant "HTML Client (WebSocket)" as Client
+
+note over Client, DMS: WebSocket connection established after login
+
+Device->Broker: MQTT Publish (iot/DEVICE-000381/state, "ON")
+Broker->DMS: MQTT Message Received
+DMS->DMS: Update PostgreSQL (led_state='ON')
+DMS->DMS: Lookup device owner (UserID)
+DMS->Client: WS Push { type: "state_update", data: { led: "ON" } }
+Client->Client: Update UI instantly
 ```
 
----
-
-# 4. OTA Update Triggered from HTML Client
+## 4. Over-The-Air (OTA) Update
 
 ```text
-title OTA Update Trigger
-HTMLClient->DeviceManagementService: POST /devices/device123/ota
-DeviceManagementService->HiveMQ: PUBLISH iot/device123/update {version:1.1.0}
-HiveMQ-->ESP8266: OTA_AVAILABLE
-ESP8266->FirmwareService: GET /firmware/version
-FirmwareService-->ESP8266: 1.1.0
-ESP8266->FirmwareService: GET /firmware/latest.bin
-FirmwareService-->ESP8266: firmware binary stream
-ESP8266->ESP8266: Flash firmware
-ESP8266->ESP8266: Reboot
-ESP8266->HiveMQ: PUBLISH iot/device123/state {ONLINE, version:1.1.0}
-HiveMQ-->DeviceManagementService: ONLINE 1.1.0
-DeviceManagementService-->HTMLClient: 202 Accepted
-```
+title 4. Over-The-Air (OTA) Update
 
----
+participant "HTML Client" as Client
+participant "Device Management Service" as DMS
+participant "HiveMQ Broker" as Broker
+participant "ESP8266" as Device
+participant "Firmware Service" as FS
 
-# 5. Query Current Device State
+Client->DMS: POST /devices/DEVICE-000381/ota (Bearer token)
+DMS->Broker: MQTT Publish (iot/DEVICE-000381/update, { "version": "1.1.0" })
+DMS-->Client: 200 OK (Command Sent)
 
-```text
-title Query Device State
-HTMLClient->DeviceManagementService: GET /devices/device123/state
-DeviceManagementService-->HTMLClient: {led:ON, online:true, firmwareVersion:1.1.0}
-```
-
----
-
-# 6. Factory Reset
-
-```text
-title Factory Reset
-HTMLClient->DeviceManagementService: POST /devices/device123/factory-reset
-DeviceManagementService->HiveMQ: PUBLISH iot/device123/command {FACTORY_RESET}
-HiveMQ-->ESP8266: FACTORY_RESET
-ESP8266->ESP8266: Clear EEPROM credentials
-ESP8266->ESP8266: Reboot
-ESP8266->ESP8266: Start Captive Portal
-ESP8266->HiveMQ: DISCONNECT
-DeviceManagementService-->HTMLClient: 200 OK
-```
-
----
-
-# 7. Device Reconnect After Reboot
-
-```text
-title Device Reconnect
-ESP8266->FirmwareService: GET /devices/device123/bootstrap
-FirmwareService-->ESP8266: MQTT configuration
-ESP8266->HiveMQ: CONNECT
-HiveMQ-->ESP8266: CONNACK
-ESP8266->HiveMQ: SUBSCRIBE command/update topics
-ESP8266->HiveMQ: PUBLISH iot/device123/state {ONLINE}
-HiveMQ-->DeviceManagementService: ONLINE
-```
-
----
-
-# 8. WebSocket + MQTT Hybrid (Local WebSocket, Backend MQTT)
-
-This shows that direct LAN control still works while backend services observe state through MQTT.
-
-```text
-title Hybrid WebSocket + MQTT
-HTMLClient->ESP8266: WebSocket LED_ON
-ESP8266->ESP8266: Turn LED ON
-ESP8266->HiveMQ: PUBLISH iot/device123/state {ON}
-HiveMQ-->DeviceManagementService: ON
-DeviceManagementService-->HTMLClient: State available via REST
-```
-
----
-
-# 9. Complete End-to-End Architecture Overview
-
-```text
-title End-to-End Overview
-HTMLClient->DeviceManagementService: HTTP REST
-DeviceManagementService->HiveMQ: MQTT Publish
-HiveMQ-->ESP8266: MQTT Command
-ESP8266->FirmwareService: HTTP Firmware/Bootstrap
-FirmwareService-->ESP8266: Config / Firmware
-ESP8266->HiveMQ: MQTT State
-HiveMQ-->DeviceManagementService: MQTT State
+Broker->Device: MQTT Message Received
+Device->Device: Parse target version
+Device->FS: GET /firmware/latest.bin
+FS-->Device: Binary Stream (.bin)
+Device->Device: Flash memory & Reboot
 ```
