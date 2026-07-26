@@ -1,9 +1,9 @@
 **/node_modules
 **/build
 **/.env
-*.bin
-*.elf
-*.map
+**/*.bin
+**/*.elf
+**/*.map
 firmware-service/firmware/
 **/dist
 **/pgdata

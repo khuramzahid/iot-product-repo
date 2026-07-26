@@ -15,7 +15,7 @@ participant "PostgreSQL (firmware_db)" as DB
 
 Device->Device: Boot
 Device->Device: Read EEPROM (Check Device ID)
-alt No Device ID found
+opt No Device ID found
     Device->FS: POST /devices/provision
     FS->DB: UPDATE device_id_pool SET allocated = TRUE RETURNING device_id
     DB-->FS: DEVICE-000381
